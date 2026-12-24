@@ -5098,6 +5098,25 @@ AppleBcmWifiHwWriteParameterUlong(PCWSTR Name, ULONG Value)
     WdfRegistryClose(key);
 }
 
+VOID
+AppleBcmWifiHwPublishDpcCounters(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw;
+
+    if (Context == NULL || KeGetCurrentIrql() > PASSIVE_LEVEL)
+        return;
+    hw = &Context->Hardware;
+    AppleBcmWifiHwWriteParameterUlong(
+        L"EventRepostRefused",
+        (ULONG)InterlockedCompareExchange(&hw->EventRepostRefused, 0, 0));
+    AppleBcmWifiHwWriteParameterUlong(
+        L"RxRepostRefused",
+        (ULONG)InterlockedCompareExchange(&hw->RxRepostRefused, 0, 0));
+    AppleBcmWifiHwWriteParameterUlong(
+        L"MsiDpcDeferred",
+        (ULONG)InterlockedCompareExchange(&hw->MsiDpcDeferred, 0, 0));
+}
+
 /*
  * READ REG_BAR2_CONFIG WITHOUT WRITING ANYTHING.
  *
@@ -8735,12 +8754,15 @@ AppleBcmWifiHandleEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         HW_LOG(DPFLTR_WARNING_LEVEL, "%s",
                "event payload failed brcm OUI / subtype validation\n");
 
-    /* Repost the buffer so the event channel does not starve. */
-    (VOID)AppleBcmWifiPostControlBuffer(
-        Context, APPLE_BCM_WIFI_MSG_EVENT_BUF_POST, bufferIndex,
-        hw->EventPoolIova +
-            (uint64_t)bufferIndex * APPLE_BCM_WIFI_EVENT_BUFFER_SIZE,
-        APPLE_BCM_WIFI_EVENT_BUFFER_SIZE);
+    /* Repost the buffer so the event channel does not starve. A refusal loses
+     * the buffer for this start (FAILURE-MODES-MSI-DPC-PASSIVE P7: counted,
+     * never silent; j316c msi-wifi-04 showed 8 lost buffers stall scans). */
+    if (!AppleBcmWifiPostControlBuffer(
+            Context, APPLE_BCM_WIFI_MSG_EVENT_BUF_POST, bufferIndex,
+            hw->EventPoolIova +
+                (uint64_t)bufferIndex * APPLE_BCM_WIFI_EVENT_BUFFER_SIZE,
+            APPLE_BCM_WIFI_EVENT_BUFFER_SIZE))
+        InterlockedIncrement(&hw->EventRepostRefused);
 }
 
 static VOID
@@ -8781,12 +8803,15 @@ AppleBcmWifiHandleRxComplete(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     }
 
     /* Return the buffer to the device without ringing the doorbell per frame;
-     * DrainRing rings the doorbell once for the whole batch. */
+     * DrainRing rings the doorbell once for the whole batch. Count refusals
+     * (FAILURE-MODES-MSI-DPC-PASSIVE P7). */
     if (AppleBcmWifiPostRxBufferEx(Context, bufferIndex, FALSE)) {
         if (hw->RxPostedCount < APPLE_BCM_WIFI_RX_BUFFER_COUNT)
             hw->RxPostedCount++;
         if (RxReposted != NULL)
             *RxReposted = TRUE;
+    } else {
+        InterlockedIncrement(&hw->RxRepostRefused);
     }
 }
 
@@ -9290,6 +9315,28 @@ AppleBcmWifiHwDpc(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     if (!AppleBcmWifiHwAccessBegin(Context))
         return;
 
+    /* Port from feat/j316c-bringup (d7e0717d, FAILURE-MODES-MSI-DPC-PASSIVE
+     * P1-P6): on the BACKPLANE TCM backend AppleBcmWifiRingSubmit refuses any
+     * submit above PASSIVE_LEVEL, so draining in this DISPATCH_LEVEL DPC loses
+     * every consumed event/RX buffer repost and starves the 8-buffer event
+     * channel. Hand the drain (and FN0 mailbox check) to the PASSIVE poll
+     * timer immediately, re-arm MAILBOXMASK, and release HwRundown. */
+    if (TcmSelectedBackend(Context) ==
+        (ULONG)APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE) {
+        InterlockedIncrement(&hw->MsiDpcDeferred);
+        if (Context->PollTimer != NULL && !Context->PollStopping &&
+            InterlockedCompareExchange(&Context->DisplayOff, 0, 0) == 0) {
+            Context->PollTimerBackedOff = FALSE;
+            (VOID)WdfTimerStart(Context->PollTimer, WDF_REL_TIMEOUT_IN_MS(0));
+        }
+        if (hw->FirmwareRunning) {
+            (VOID)Pcie2Write32(Context, hw->Reg.MailboxMask,
+                              hw->Reg.IntD2HDoorbell | hw->Reg.IntFn0);
+        }
+        AppleBcmWifiHwAccessEnd(Context);
+        return;
+    }
+
     if ((status & hw->Reg.IntFn0) != 0)
         AppleBcmWifiHandleMailboxData(Context);
 
@@ -9434,6 +9481,11 @@ AppleBcmWifiHwStartDatapath(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 
     if (!hw->RingsLive)
         return STATUS_INVALID_DEVICE_STATE;
+
+    InterlockedExchange(&hw->EventRepostRefused, 0);
+    InterlockedExchange(&hw->RxRepostRefused, 0);
+    InterlockedExchange(&hw->MsiDpcDeferred, 0);
+    AppleBcmWifiHwPublishDpcCounters(Context);
 
     /*
      * Latch the BAR0 window on the PCIe2 core BEFORE anything rings a doorbell
@@ -11574,6 +11626,7 @@ AppleBcmWifiHwStop(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
            "polled-fallback=%d rx-posted=%lu\n",
            hw->InterruptsClaimed, hw->InterruptsSpurious, hw->DpcRuns,
            hw->PolledFallbackActive, hw->RxPostedCount);
+    AppleBcmWifiHwPublishDpcCounters(Context);
 
     for (index = 0; index < APPLE_BCM_WIFI_COMMON_RING_COUNT; index++)
         hw->CommonRings[index].Live = FALSE;

@@ -66,6 +66,9 @@ build_and_run "$compiler" aic2_csrt_table \
     tests/test_aic2_csrt_table.c --
 build_and_run "$compiler" aic2_msi_lines \
     aic2_platform.c tests/test_aic2_msi_lines.c --
+build_and_run "$compiler" aic2_t6001_msi \
+    aic1_layout.c aic1_platform.c aic2_layout.c aic2_platform.c \
+    aic3_layout.c aic3_platform.c aic_native.c tests/test_aic2_t6001_msi.c --
 build_only "$compiler" emit_aic2_csrt \
     aic_csrt_common.c aic2_platform.c aic2_csrt_table.c emit_aic2_csrt.c --
 
@@ -131,6 +134,10 @@ if command -v clang >/dev/null 2>&1; then
         -fsanitize=address,undefined
     build_and_run clang aic2_msi_lines-sanitize \
         aic2_platform.c tests/test_aic2_msi_lines.c -- \
+        -fsanitize=address,undefined
+    build_and_run clang aic2_t6001_msi-sanitize \
+        aic1_layout.c aic1_platform.c aic2_layout.c aic2_platform.c \
+        aic3_layout.c aic3_platform.c aic_native.c tests/test_aic2_t6001_msi.c -- \
         -fsanitize=address,undefined
     build_and_run clang aic3_layout-sanitize \
         aic3_layout.c aic3_platform.c tests/test_aic3_layout.c -- \

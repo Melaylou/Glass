@@ -16,6 +16,10 @@ static const APPLE_KBL_PLATFORM_LAYOUT apple_kbl_legacy_layouts[] = {
     { APPLE_KBL_T6020_FPWM0_BASE, APPLE_KBL_T6020_PMGR_EAST_BASE,
       APPLE_KBL_T6020_PMGR_EAST_BASE, APPLE_KBL_T6020_PS_SIO_OFFSET,
       APPLE_KBL_T6020_PS_FPWM0_OFFSET, true, false },
+    /* M1 Max / T6001 (j316c): same fpwm0 as T6020, pmgr page 0x28E580000,
+     * ps_sio 0x180, ps_fpwm0 0x190 (this Mac's ADT; FAILURE-MODES-T6001.md). */
+    { UINT64_C(0x39B030000), UINT64_C(0x28E580000),
+      UINT64_C(0x28E580000), 0x180u, 0x190u, true, false },
     /* M4 Pro/Max / T6040-T6041 (J614s/J616s): fpwm0 below ps_sio. */
     { UINT64_C(0x429040000), UINT64_C(0x502280000),
       UINT64_C(0x502280000), 0x120u, 0x138u, true, false },

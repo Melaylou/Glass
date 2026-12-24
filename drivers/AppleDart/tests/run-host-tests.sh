@@ -44,6 +44,11 @@ build_and_run "$compiler" sart AppleSartCore.c AppleSartCoreTests.c
     "$root/AppleDartT8110DomainCore.c" \
     "$root/tests/AppleDartT8110DomainCoreTests.c" \
     -o "$out/dart-t8110-domain"
+"$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+    "$root/AppleDartT6000DomainCore.c" \
+    "$root/tests/AppleDartT6000DomainCoreTests.c" \
+    -o "$out/dart-t6000-domain"
+"$out/dart-t6000-domain"
 "$out/dart-t8110-domain"
 "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
     "$root/AppleDartWirelessHandoffCore.c" \
@@ -109,6 +114,12 @@ if command -v clang >/dev/null 2>&1; then
         "$root/tests/AppleDartT8110DomainCoreTests.c" \
         -o "$out/dart-t8110-domain-sanitize"
     "$out/dart-t8110-domain-sanitize"
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined \
+        "$root/AppleDartT6000DomainCore.c" \
+        "$root/tests/AppleDartT6000DomainCoreTests.c" \
+        -o "$out/dart-t6000-domain-sanitize"
+    "$out/dart-t6000-domain-sanitize"
     clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
         -fsanitize=address,undefined \
         "$root/AppleDartWirelessHandoffCore.c" \

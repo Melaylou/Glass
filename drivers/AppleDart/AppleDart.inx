@@ -53,7 +53,13 @@ Provider = %ProviderName%
 ; the built .sys for its string table. Leaving the version at 0.7.0.0 would let
 ; dism keep an older image while the operator believed a new one was installed
 ; -- the exact trap the 0.4.0.0 note above records.
-DriverVer = 08/01/2026,0.8.0.0
+;
+; 0.9.0.0 (2026-12-09): T6000 DART (j316c dart-apcie0). An optional DRTG method
+; selects the generation: absent or 1 = T8110 (J414s, unchanged), 2 = T6000 with
+; the NWH2 ABI v3 descriptor, aperture pinned at 0x581008000, a read-only T6000
+; SID-1 adoption gate and the STREAM_SELECT/STREAM_COMMAND TLB flush. See
+; FAILURE-MODES-T6000.md.
+DriverVer = 12/09/2026,0.9.0.0
 CatalogFile = AppleDart.cat
 PnpLockdown = 1
 
@@ -112,5 +118,5 @@ SPSVCINST_ASSOCSERVICE = 0x00000002
 ProviderName = "Aurora Silicon"
 ManufacturerName = "Aurora Silicon"
 DiskName = "Aurora Silicon Apple T6020 PCIe DART IOMMU driver"
-AppleDart.DeviceDesc = "Apple T6020 PCIe DART IOMMU"
+AppleDart.DeviceDesc = "Apple PCIe DART IOMMU (T6020/T6000)"
 AppleDart.ServiceDesc = "Apple T6020 PCIe DART IOMMU driver"

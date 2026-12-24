@@ -2086,6 +2086,11 @@ void AppleBcmWifiBuildDisconnectOpEx(struct apple_bcm_wifi_iovar_op *Op,
  * AppleBcmWifiBuildDisconnectOpEx instead. */
 void AppleBcmWifiBuildDisconnectOp(struct apple_bcm_wifi_iovar_op *Op);
 
+/* Returns non-zero when DOT11_RESET should send WLC_DISASSOC to firmware
+ * (link up or a non-zero cached peer BSSID, matching Linux brcmf_link_down).
+ * Sending DISASSOC while idle traps BCM4387 firmware on j316c. */
+int AppleBcmWifiResetNeedsDisassoc(const uint8_t Bssid[6], int LinkUp);
+
 /*
  * ---------------------------------------------------------------------
  * CIPHER KEY PROGRAMMING -- the host-supplicant half of the association.

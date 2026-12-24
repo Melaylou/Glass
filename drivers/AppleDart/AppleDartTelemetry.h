@@ -114,6 +114,13 @@ enum apple_dart_stage {
 #define APPLE_DART_TELEMETRY_FLAG_INTERNAL_IOCTL_ROUTED UINT32_C(0x00000080)
 
 /*
+ * Set when DRTG selected the T6000 generation (j316c). Then inherited_tcr_sid1/
+ * inherited_ttbr_sid1 hold the T6000 TCR(1)/TTBR(1,0) and inherited_protect holds the
+ * T6000 CONFIG register (T6000 has no PROTECT). A new bit, so no field moves.
+ */
+#define APPLE_DART_TELEMETRY_FLAG_DART_T6000 UINT32_C(0x00000100)
+
+/*
  * Fixed-width REG_BINARY record. 64-bit fields lead so natural alignment
  * inserts no compiler padding; the size assert below is what keeps the offline
  * decoder honest.

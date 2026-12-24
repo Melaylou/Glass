@@ -323,6 +323,19 @@ TestDisconnectOp(void)
                 allZero = 0;
         CHECK(allZero == 1, "the legacy form's ea is all-zero");
     }
+
+    {
+        const uint8_t zeroBssid[6] = {0, 0, 0, 0, 0, 0};
+
+        CHECK(AppleBcmWifiResetNeedsDisassoc(zeroBssid, 0) == 0,
+              "idle DOT11_RESET (link down, zero BSSID) skips DISASSOC");
+        CHECK(AppleBcmWifiResetNeedsDisassoc(NULL, 0) == 0,
+              "idle DOT11_RESET (link down, NULL BSSID) skips DISASSOC");
+        CHECK(AppleBcmWifiResetNeedsDisassoc(zeroBssid, 1) == 1,
+              "DOT11_RESET with link up sends DISASSOC");
+        CHECK(AppleBcmWifiResetNeedsDisassoc(bssid, 0) == 1,
+              "DOT11_RESET with cached peer BSSID sends DISASSOC");
+    }
 }
 
 static void

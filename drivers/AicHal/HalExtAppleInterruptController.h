@@ -321,6 +321,11 @@ typedef struct _NTASI_AIC_CONTEXT {
     volatile LONG HandoffEnterLogged;
     volatile LONG HandoffYoungLogged;
     BOOLEAN HandoffMutated;
+    /*
+     * Virtual timer GSIV read from ACPI GTDT (offset 0x40), fallback 27.
+     * Keep at tail so existing offsets stay stable.
+     */
+    ULONG GtdtVirtualTimerLine;
 } NTASI_AIC_CONTEXT, *PNTASI_AIC_CONTEXT;
 
 C_ASSERT(sizeof(INTERRUPT_TARGET) == 24);

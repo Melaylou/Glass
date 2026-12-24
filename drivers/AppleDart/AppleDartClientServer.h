@@ -83,8 +83,14 @@ typedef struct _APPLE_DART_CLIENT_SERVER {
     WDFWAITLOCK Lock;
 
     /* Live only between a successful PrepareHardware and ReleaseHardware. */
-    volatile ULONG *DartRegisters; /* for the single TLB_CMD write */
+    volatile ULONG *DartRegisters; /* for the SID-1 TLB flush only */
     ULONG DartRegisterLength;
+    /*
+     * NTASI_DART_GENERATION_T8110 (1, J414s: one TLB_CMD write) or
+     * NTASI_DART_GENERATION_T6000 (2, j316c: STREAM_SELECT + STREAM_COMMAND, see
+     * AppleDartT6000DomainCore.h). Set by PrepareHardware before Start.
+     */
+    ULONG DartGeneration;
     uint64_t *L1;                  /* carveout + 0x0000 */
     uint64_t *ClientL2;            /* carveout + 0x8000 */
     uint64_t ClientL2Physical;

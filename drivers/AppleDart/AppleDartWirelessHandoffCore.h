@@ -34,6 +34,10 @@
 /* "NWH2" as a little-endian u32, matching WIRELESS_HANDOFF_V2_SIGNATURE. */
 #define NTASI_DART_WIRELESS_HANDOFF_SIGNATURE 0x3248574eu
 #define NTASI_DART_WIRELESS_HANDOFF_VERSION 2u
+/* ABI v3 (j316c): identical layout; the Reserved word carries the DART generation. */
+#define NTASI_DART_WIRELESS_HANDOFF_VERSION_V3 3u
+#define NTASI_DART_GENERATION_T8110 1u
+#define NTASI_DART_GENERATION_T6000 2u
 #define NTASI_DART_WIRELESS_HANDOFF_STRUCT_SIZE 96u
 #define NTASI_DART_WIRELESS_HANDOFF_FLAG_INSTALLED 0x00000001u
 #define NTASI_DART_WIRELESS_HANDOFF_SID 1u
@@ -138,6 +142,19 @@ int ntasi_dart_wireless_handoff_validate(
     size_t carveout_length,
     uint64_t carveout_physical,
     uint64_t dart_physical_base,
+    struct ntasi_dart_wireless_handoff_descriptor *out_descriptor);
+
+/*
+ * Same checks for a given DART generation: 1 (T8110) expects ABI v2 with Reserved 0, which is
+ * what ntasi_dart_wireless_handoff_validate() does; 2 (T6000) expects ABI v3 with Reserved 2.
+ * Any other generation is an argument error.
+ */
+int ntasi_dart_wireless_handoff_validate_generation(
+    const uint8_t *carveout,
+    size_t carveout_length,
+    uint64_t carveout_physical,
+    uint64_t dart_physical_base,
+    uint32_t generation,
     struct ntasi_dart_wireless_handoff_descriptor *out_descriptor);
 
 #endif

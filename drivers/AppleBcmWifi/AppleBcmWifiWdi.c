@@ -4038,6 +4038,7 @@ WdiHandleDot11Reset(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
     NTSTATUS status;
     uint8_t requestedMac[6];
     BOOLEAN haveMac = FALSE;
+    size_t opCount;
 
     /* Fresh per-reset telemetry record: the MAC-apply fields are filled by the
      * completion, so clear them here to avoid reading a prior reset's values. */
@@ -4155,8 +4156,16 @@ WdiHandleDot11Reset(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
     else
         RtlZeroMemory(wdi->ResetRequestedMac, sizeof(wdi->ResetRequestedMac));
 
-    status = WdiQueueWork(Context, WDI_TASK_DOT11_RESET, NULL, &op, 1, NULL,
-                          NULL, 0, 0);
+    /* Port from feat/j316c-bringup (ea451318): Linux sends DISASSOC only with
+     * a peer (brcmf_link_down: BRCMF_VIF_STATUS_CONNECTED). With no link and
+     * no cached connect BSSID the reset queues no firmware op and the work
+     * item completes it as success, avoiding a BCM4387 firmware NULL write. */
+    opCount = AppleBcmWifiResetNeedsDisassoc(wdi->ConnectBssid,
+                                             Context->LinkUp ? 1 : 0)
+                  ? 1u
+                  : 0u;
+    status = WdiQueueWork(Context, WDI_TASK_DOT11_RESET, NULL, &op, opCount,
+                          NULL, NULL, 0, 0);
     if (!NT_SUCCESS(status)) {
         wdi->ResetMacPending = 0u;
         (VOID)WdiTaskRelease(Context, &wdi->ConnectTask, WDI_TASK_DOT11_RESET);

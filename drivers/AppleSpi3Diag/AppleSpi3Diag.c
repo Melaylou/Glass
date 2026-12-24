@@ -48,6 +48,10 @@ static const APPLE_SPI3_BOARD_PROFILE AppleSpi3BoardProfiles[] = {
  */
 #define APPLE_SPI_MAX_REPORTS_PER_INTERRUPT 1U
 #define APPLE_SPI_MAX_CONSECUTIVE_READ_ERRORS 3U
+#define APPLE_SPI_RETRY_PAUSE_MIN_MS 10U
+#define APPLE_SPI_RETRY_PAUSE_MAX_MS 250U
+#define APPLE_SPI_RECORD_PERIOD_MS 10000
+#define APPLE_SPI_RECORD_TICKS_PER_FLUSH 6U
 
 typedef enum _APPLE_SPI3_VHF_OPERATION_TYPE {
     AppleSpi3VhfGetFeature,
@@ -805,6 +809,23 @@ AppleSpi3StartVhf(
 }
 
 static VOID
+AppleSpi3NoteReadError(
+    PAPPLE_SPI3_DIAG_CONTEXT Context,
+    APPLE_SPI_HID_STATUS Status
+    )
+{
+    ULONG slot = (ULONG)Status < APPLE_SPI3_STATUS_SLOTS ?
+        (ULONG)Status : APPLE_SPI3_STATUS_SLOTS - 1U;
+
+    Context->Record.StatusCount[slot]++;
+    if (Context->ConsecutiveReadErrors >
+        Context->Record.MaxConsecutiveReadErrors)
+        Context->Record.MaxConsecutiveReadErrors =
+            Context->ConsecutiveReadErrors;
+    KeQuerySystemTimePrecise((PLARGE_INTEGER)&Context->Record.LastErrorTime);
+}
+
+static VOID
 AppleSpi3DrainInput(
     PAPPLE_SPI3_DIAG_CONTEXT Context
     )
@@ -833,8 +854,11 @@ AppleSpi3DrainInput(
         if (hidStatus != AppleSpiHidSuccess) {
             Context->ReportErrors++;
             Context->ConsecutiveReadErrors++;
+            AppleSpi3NoteReadError(Context, hidStatus);
+            /* I2/I3: with recovery the work item pauses and tries again. */
             if (Context->ConsecutiveReadErrors >=
-                APPLE_SPI_MAX_CONSECUTIVE_READ_ERRORS)
+                    APPLE_SPI_MAX_CONSECUTIVE_READ_ERRORS &&
+                !Context->RecoveryActive)
                 Context->InputEnabled = FALSE;
             SPI3_LOG(DPFLTR_ERROR_LEVEL,
                      "stage=interrupt read-failed status=%u errors=%lu "
@@ -933,6 +957,7 @@ AppleSpi3DrainInput(
         }
 
         Context->ReportsSubmitted++;
+        KeQuerySystemTimePrecise((PLARGE_INTEGER)&Context->Record.LastReportTime);
         if (Context->ReportsSubmitted <= 8) {
             SPI3_LOG(DPFLTR_INFO_LEVEL,
                      "stage=interrupt submitted count=%lu device=%u length=%u "
@@ -1005,6 +1030,44 @@ AppleSpi3EvtSpiInterruptDpc(
     KeSetEvent(&context->SpiCompletion, IO_NO_INCREMENT, FALSE);
 }
 
+static VOID
+AppleSpi3ServiceInput(
+    PAPPLE_SPI3_DIAG_CONTEXT Context,
+    WDFINTERRUPT Interrupt
+    )
+{
+    if (Context->InputEnabled) {
+        ULONG errors;
+
+        WdfWaitLockAcquire(Context->TransportLock, NULL);
+        AppleSpi3DrainInput(Context);
+        errors = Context->ConsecutiveReadErrors;
+        WdfWaitLockRelease(Context->TransportLock);
+
+        if (Context->RecoveryActive &&
+            errors >= APPLE_SPI_MAX_CONSECUTIVE_READ_ERRORS) {
+            ULONG step = errors - APPLE_SPI_MAX_CONSECUTIVE_READ_ERRORS;
+            ULONG pause = step >= 5U ? APPLE_SPI_RETRY_PAUSE_MAX_MS :
+                APPLE_SPI_RETRY_PAUSE_MIN_MS << step;
+            LARGE_INTEGER delay;
+
+            Context->Record.Pauses++;
+            delay.QuadPart = -(LONGLONG)pause * 10000LL;
+            (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        }
+    }
+
+    WdfInterruptAcquireLock(Interrupt);
+    if (Context->InputEnabled) {
+        (void)AppleGpioAcknowledgeInterrupt(&Context->NubGpioIo,
+                                            Context->Board->ReadyPin);
+        (void)AppleGpioConfigureInterruptLevelLow(
+            &Context->NubGpioIo, Context->Board->ReadyPin,
+            Context->Board->ReadyInterruptGroup);
+    }
+    WdfInterruptReleaseLock(Interrupt);
+}
+
 VOID
 AppleSpi3EvtInterruptWorkItem(
     WDFINTERRUPT Interrupt,
@@ -1017,21 +1080,204 @@ AppleSpi3EvtInterruptWorkItem(
     UNREFERENCED_PARAMETER(AssociatedObject);
     context->InterruptWorkItemsRun++;
 
-    if (context->InputEnabled) {
-        WdfWaitLockAcquire(context->TransportLock, NULL);
-        AppleSpi3DrainInput(context);
-        WdfWaitLockRelease(context->TransportLock);
-    }
+    AppleSpi3ServiceInput(context, Interrupt);
+}
 
-    WdfInterruptAcquireLock(Interrupt);
-    if (context->InputEnabled) {
-        (void)AppleGpioAcknowledgeInterrupt(&context->NubGpioIo,
-                                            context->Board->ReadyPin);
-        (void)AppleGpioConfigureInterruptLevelLow(
-            &context->NubGpioIo, context->Board->ReadyPin,
-            context->Board->ReadyInterruptGroup);
+/* INPUT-RECOVERY-FAILURE-MODES.md: runs only with RecoveryActive. */
+static VOID
+AppleSpi3WriteRecord(
+    PAPPLE_SPI3_DIAG_CONTEXT Context,
+    BOOLEAN Ready,
+    BOOLEAN Flush
+    )
+{
+    DECLARE_CONST_UNICODE_STRING(recordName, L"InputRecord");
+    DECLARE_CONST_UNICODE_STRING(previousName, L"InputRecordPrev");
+    PAPPLE_SPI3_INPUT_RECORD record = &Context->Record;
+    WDFKEY key;
+
+    record->Writes++;
+    record->InterruptsHandled = Context->InterruptsHandled;
+    record->InterruptWorkItemsRun = Context->InterruptWorkItemsRun;
+    record->SpiInterruptsHandled = Context->SpiInterruptsHandled;
+    record->SpiInterruptTimeouts = Context->SpiInterruptTimeouts;
+    record->ReportsSubmitted = Context->ReportsSubmitted;
+    record->ReportErrors = Context->ReportErrors;
+    record->ConsecutiveReadErrors = Context->ConsecutiveReadErrors;
+    record->KeyboardReportErrors = Context->KeyboardReportErrors;
+    record->TrackpadReportErrors = Context->TrackpadReportErrors;
+    record->SubmitErrors = Context->SubmitErrors;
+    record->ReadyAsserted = Ready;
+    KeQuerySystemTimePrecise((PLARGE_INTEGER)&record->WriteTime);
+
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(
+            Context->Device, PLUGPLAY_REGKEY_DEVICE,
+            KEY_QUERY_VALUE | KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    if (!Context->RecordPrevSaved) {
+        APPLE_SPI3_INPUT_RECORD previous;
+        ULONG length = 0;
+
+        if (NT_SUCCESS(WdfRegistryQueryValue(key, &recordName,
+                                             sizeof(previous), &previous,
+                                             &length, NULL)) &&
+            length == sizeof(previous))
+            (void)WdfRegistryAssignValue(key, &previousName, REG_BINARY,
+                                         sizeof(previous), &previous);
+        Context->RecordPrevSaved = TRUE;
     }
-    WdfInterruptReleaseLock(Interrupt);
+    (void)WdfRegistryAssignValue(key, &recordName, REG_BINARY,
+                                 sizeof(*record), record);
+    if (Flush)
+        (void)ZwFlushKey(WdfRegistryWdmGetHandle(key));
+    WdfRegistryClose(key);
+}
+
+/* I10: each step of a permitted start leaves its status, record or not. */
+static VOID
+AppleSpi3NoteStart(
+    WDFKEY Key,
+    PCWSTR Name,
+    ULONG Value
+    )
+{
+    UNICODE_STRING name;
+
+    RtlInitUnicodeString(&name, Name);
+    (void)WdfRegistryAssignULong(Key, &name, Value);
+}
+
+static VOID
+AppleSpi3NoteDevice(
+    PAPPLE_SPI3_DIAG_CONTEXT Context,
+    PCWSTR Name,
+    ULONG Value
+    )
+{
+    WDFKEY key;
+
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(
+            Context->Device, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE,
+            WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    AppleSpi3NoteStart(key, Name, Value);
+    WdfRegistryClose(key);
+}
+
+VOID
+AppleSpi3EvtRecordTimer(
+    WDFTIMER Timer
+    )
+{
+    PAPPLE_SPI3_DIAG_CONTEXT context =
+        AppleSpi3GetContext((WDFDEVICE)WdfTimerGetParentObject(Timer));
+    ULONG workItems = context->InterruptWorkItemsRun;
+    ULONG troubleBefore = context->Record.ReportErrors +
+        context->Record.Rescues;
+    BOOLEAN ready;
+
+    if (context->RecordTicks == 0)
+        AppleSpi3NoteDevice(context, L"InputStartTicks",
+                            1U | (context->RecordTimerRunning ? 2U : 0U) |
+                            (context->InputEnabled ? 4U : 0U));
+    if (!context->RecordTimerRunning || !context->InputEnabled)
+        return;
+
+    ready = AppleSpi3IsReady(context) != 0;
+    if (ready && workItems == context->LastTickWorkItems) {
+        LARGE_INTEGER delay;
+
+        delay.QuadPart = -50LL * 10000LL;
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        ready = AppleSpi3IsReady(context) != 0;
+        if (ready && workItems == context->InterruptWorkItemsRun) {
+            context->Record.Rescues++;
+            AppleSpi3ServiceInput(context, context->InputInterrupt);
+        }
+    }
+    context->LastTickWorkItems = context->InterruptWorkItemsRun;
+    context->RecordTicks++;
+    AppleSpi3WriteRecord(
+        context, ready,
+        context->RecordTicks % APPLE_SPI_RECORD_TICKS_PER_FLUSH == 1U ||
+            context->ReportErrors + context->Record.Rescues != troubleBefore);
+
+    if (context->RecordTimerRunning)
+        (void)WdfTimerStart(Timer,
+                            WDF_REL_TIMEOUT_IN_MS(APPLE_SPI_RECORD_PERIOD_MS));
+}
+
+static VOID
+AppleSpi3StopRecordTimer(
+    PAPPLE_SPI3_DIAG_CONTEXT Context
+    )
+{
+    if (Context->RecordTimer == NULL)
+        return;
+    /* I6: a callback past its flag check can start the timer once more. */
+    Context->RecordTimerRunning = FALSE;
+    (void)WdfTimerStop(Context->RecordTimer, TRUE);
+    (void)WdfTimerStop(Context->RecordTimer, TRUE);
+}
+
+/* I1: the one-start permission is gone from the disk before it is used. */
+static VOID
+AppleSpi3ReadRecoveryPermission(
+    PAPPLE_SPI3_DIAG_CONTEXT Context
+    )
+{
+    DECLARE_CONST_UNICODE_STRING(name, L"InputRecovery");
+    ULONG mode = 0;
+    WDFKEY key;
+
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(
+            Context->Device, PLUGPLAY_REGKEY_DEVICE,
+            KEY_QUERY_VALUE | KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &mode))) {
+        if (mode == 2U)
+            Context->RecoveryActive = TRUE;
+        else if (mode == 1U) {
+            NTSTATUS remove = WdfRegistryRemoveValue(key, &name);
+            NTSTATUS flush = NT_SUCCESS(remove) ?
+                ZwFlushKey(WdfRegistryWdmGetHandle(key)) : remove;
+
+            /* Early in a boot the flush can fail: tried again in D0. */
+            Context->RecoveryActive = NT_SUCCESS(remove);
+            Context->RecoveryUnflushed = !NT_SUCCESS(flush);
+            AppleSpi3NoteStart(key, L"InputStartRemove", (ULONG)remove);
+            AppleSpi3NoteStart(key, L"InputStartFlush", (ULONG)flush);
+            AppleSpi3NoteStart(key, L"InputStartActive",
+                               Context->RecoveryActive);
+            AppleSpi3NoteStart(key, L"InputStartTimer", MAXULONG);
+            AppleSpi3NoteStart(key, L"InputStartTicks", 0);
+        }
+    }
+    WdfRegistryClose(key);
+}
+
+/* I1, second try. Still not on the disk: this start keeps the old behaviour. */
+static VOID
+AppleSpi3FlushPermission(
+    PAPPLE_SPI3_DIAG_CONTEXT Context
+    )
+{
+    NTSTATUS status;
+    WDFKEY key;
+
+    if (!Context->RecoveryUnflushed)
+        return;
+    status = WdfDeviceOpenRegistryKey(
+        Context->Device, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE,
+        WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (NT_SUCCESS(status)) {
+        status = ZwFlushKey(WdfRegistryWdmGetHandle(key));
+        AppleSpi3NoteStart(key, L"InputStartFlushRetry", (ULONG)status);
+        WdfRegistryClose(key);
+    }
+    Context->RecoveryUnflushed = !NT_SUCCESS(status);
+    if (!NT_SUCCESS(status))
+        Context->RecoveryActive = FALSE;
 }
 
 NTSTATUS
@@ -1310,6 +1556,24 @@ AppleSpi3EvtDeviceAdd(
     status = WdfWaitLockCreate(&workItemAttributes, &context->TransportLock);
     if (!NT_SUCCESS(status))
         return status;
+    AppleSpi3ReadRecoveryPermission(context);
+    if (context->RecoveryActive) {
+        WDF_TIMER_CONFIG timerConfig;
+
+        WDF_TIMER_CONFIG_INIT(&timerConfig, AppleSpi3EvtRecordTimer);
+        timerConfig.AutomaticSerialization = FALSE;
+        WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+        attributes.ParentObject = device;
+        attributes.ExecutionLevel = WdfExecutionLevelPassive;
+        status = WdfTimerCreate(&timerConfig, &attributes,
+                                &context->RecordTimer);
+        AppleSpi3NoteDevice(context, L"InputStartTimer", (ULONG)status);
+        if (!NT_SUCCESS(status)) {
+            /* Input matters more than the record. */
+            context->RecordTimer = NULL;
+            context->RecoveryActive = FALSE;
+        }
+    }
     WDF_INTERRUPT_CONFIG_INIT(&interruptConfig, AppleSpi3EvtInterruptIsr,
                               NULL);
     interruptConfig.EvtInterruptEnable = AppleSpi3EvtInterruptEnable;
@@ -1499,6 +1763,7 @@ AppleSpi3EvtD0Exit(
     PAPPLE_SPI3_DIAG_CONTEXT context = AppleSpi3GetContext(Device);
 
     UNREFERENCED_PARAMETER(TargetState);
+    AppleSpi3StopRecordTimer(context);
     context->InputEnabled = FALSE;
     if (context->Board != NULL) {
         (void)AppleGpioMaskInterrupt(&context->NubGpioIo,
@@ -1538,6 +1803,18 @@ AppleSpi3EvtD0EntryPostInterruptsEnabled(
     KeClearEvent(&context->SpiCompletion);
     context->SpiIo.ResetCompletion = AppleSpi3ResetSpiCompletion;
     context->SpiIo.WaitForCompletion = AppleSpi3WaitForSpiCompletion;
+    AppleSpi3FlushPermission(context);
+    if (context->RecoveryActive) {
+        RtlZeroMemory(&context->Record, sizeof(context->Record));
+        context->Record.Magic = APPLE_SPI3_INPUT_RECORD_MAGIC;
+        context->Record.Bytes = sizeof(context->Record);
+        KeQuerySystemTimePrecise((PLARGE_INTEGER)&context->Record.StartTime);
+        context->RecordTicks = 0;
+        context->LastTickWorkItems = context->InterruptWorkItemsRun;
+        context->RecordTimerRunning = TRUE;
+        (void)WdfTimerStart(context->RecordTimer,
+                            WDF_REL_TIMEOUT_IN_MS(APPLE_SPI_RECORD_PERIOD_MS));
+    }
     SPI3_LOG(DPFLTR_INFO_LEVEL, "%s",
              "stage=spi-completion bootstrap=polling runtime=interrupt\n");
     return STATUS_SUCCESS;

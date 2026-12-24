@@ -204,6 +204,54 @@ static void test_j414s_l1_crc_provenance(void)
 }
 
 
+/*
+ * NWH2 ABI v3 (j316c, FAILURE-MODES-T6000.md T4/T5): same 96-byte layout, Version 3, and the
+ * former Reserved word carries the DART generation (2 = T6000). Rewrites the valid v2 carveout.
+ */
+#define T6000_DART_BASE UINT64_C(0x581008000)
+
+static void make_v3(uint16_t version, uint32_t generation)
+{
+    uint8_t *descriptor = carveout + NTASI_DART_WIRELESS_HANDOFF_DESCRIPTOR_OFFSET;
+
+    build_valid_carveout();
+    write_u16le(descriptor + 4, version);
+    write_u64le(descriptor + 48, T6000_DART_BASE);
+    write_u32le(descriptor + 92, generation);
+    write_u32le(descriptor + 88, 0u);
+    write_u32le(descriptor + 88, ntasi_dart_wireless_handoff_crc32(
+                                     descriptor, NTASI_DART_WIRELESS_HANDOFF_STRUCT_SIZE));
+}
+
+static int validate_gen(uint32_t generation)
+{
+    return ntasi_dart_wireless_handoff_validate_generation(
+        carveout, sizeof(carveout), TEST_CARVEOUT_BASE, T6000_DART_BASE, generation, NULL);
+}
+
+static void test_v3_t6000(void)
+{
+    make_v3(3u, 2u);
+    check(validate_gen(NTASI_DART_GENERATION_T6000) == NTASI_DART_WIRELESS_HANDOFF_OK,
+          "v3 T6000 descriptor validates under generation 2");
+    check(validate_gen(NTASI_DART_GENERATION_T8110) == NTASI_DART_WIRELESS_HANDOFF_ERR_VERSION,
+          "T4: v3 descriptor refused under generation 1");
+    make_v3(2u, 0u);
+    check(validate_gen(NTASI_DART_GENERATION_T6000) == NTASI_DART_WIRELESS_HANDOFF_ERR_VERSION,
+          "T4: v2 descriptor refused under generation 2");
+    make_v3(3u, 1u);
+    check(validate_gen(NTASI_DART_GENERATION_T6000) ==
+              NTASI_DART_WIRELESS_HANDOFF_ERR_RESERVED_FIELD,
+          "T5: v3 descriptor naming a T8110 refused");
+    make_v3(3u, 2u);
+    check(validate_gen(3u) == NTASI_DART_WIRELESS_HANDOFF_ERR_ARGUMENT,
+          "unknown generation refused");
+    check(ntasi_dart_wireless_handoff_validate_generation(
+              carveout, sizeof(carveout), TEST_CARVEOUT_BASE, TEST_DART_BASE,
+              NTASI_DART_GENERATION_T6000, NULL) == NTASI_DART_WIRELESS_HANDOFF_ERR_DART_BASE,
+          "v3 descriptor must name the discovered DART base");
+}
+
 int main(void)
 {
     struct ntasi_dart_wireless_handoff_descriptor decoded;
@@ -356,6 +404,7 @@ int main(void)
           "carveout still validates after every corruption case restored its byte");
 
     test_j414s_l1_crc_provenance();
+    test_v3_t6000();
 
     printf("apple-dart-wireless-handoff: descriptor ABI v2 validation passed\n");
     return 0;

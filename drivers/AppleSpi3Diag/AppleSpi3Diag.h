@@ -46,6 +46,38 @@ typedef struct _APPLE_SPI3_BOARD_PROFILE {
  * the Fn layer stays off and keys pass through unchanged (K9). */
 #define APPLE_SPI3_KEYBOARD_DESCRIPTOR_MAX (APPLE_SPI_HID_DESCRIPTOR_MAX + 128U)
 
+/* INPUT-RECOVERY-FAILURE-MODES.md: registry value InputRecord. */
+#define APPLE_SPI3_INPUT_RECORD_MAGIC 0x31524E49U /* 'INR1' */
+#define APPLE_SPI3_STATUS_SLOTS 12U
+
+typedef struct _APPLE_SPI3_INPUT_RECORD {
+    ULONG Magic;
+    ULONG Bytes;
+    LONGLONG StartTime;        /* system time, 100 ns, UTC */
+    LONGLONG WriteTime;
+    LONGLONG LastReportTime;
+    LONGLONG LastErrorTime;
+    ULONG Writes;
+    ULONG InterruptsHandled;
+    ULONG InterruptWorkItemsRun;
+    ULONG SpiInterruptsHandled;
+    ULONG SpiInterruptTimeouts;
+    ULONG ReportsSubmitted;
+    ULONG ReportErrors;
+    ULONG ConsecutiveReadErrors;
+    ULONG MaxConsecutiveReadErrors;
+    ULONG KeyboardReportErrors;
+    ULONG TrackpadReportErrors;
+    ULONG SubmitErrors;
+    ULONG Pauses;
+    ULONG Rescues;
+    ULONG ReadyAsserted;
+    ULONG StatusCount[APPLE_SPI3_STATUS_SLOTS]; /* by APPLE_SPI_HID_STATUS */
+    ULONG Reserved;
+} APPLE_SPI3_INPUT_RECORD, *PAPPLE_SPI3_INPUT_RECORD;
+
+C_ASSERT(sizeof(APPLE_SPI3_INPUT_RECORD) == 152);
+
 typedef struct _APPLE_SPI3_DIAG_CONTEXT {
     WDFDEVICE Device;
     const APPLE_SPI3_BOARD_PROFILE *Board;
@@ -77,6 +109,14 @@ typedef struct _APPLE_SPI3_DIAG_CONTEXT {
     ULONG KeyboardReportErrors;
     ULONG TrackpadReportErrors;
     ULONG SubmitErrors;
+    WDFTIMER RecordTimer;
+    BOOLEAN RecoveryActive;
+    BOOLEAN RecoveryUnflushed;
+    BOOLEAN RecordTimerRunning;
+    BOOLEAN RecordPrevSaved;
+    ULONG RecordTicks;
+    ULONG LastTickWorkItems;
+    APPLE_SPI3_INPUT_RECORD Record;
     APPLE_HID_INPUT_LAYOUT KeyboardInputLayout;
     APPLE_KBD_FN_STATE KeyboardFn;
     BOOLEAN KeyboardFnActive;
@@ -114,6 +154,7 @@ EVT_WDF_INTERRUPT_DISABLE AppleSpi3EvtInterruptDisable;
 EVT_WDF_INTERRUPT_ISR AppleSpi3EvtSpiInterruptIsr;
 EVT_WDF_INTERRUPT_DPC AppleSpi3EvtSpiInterruptDpc;
 EVT_WDF_WORKITEM AppleSpi3EvtVhfWorkItem;
+EVT_WDF_TIMER AppleSpi3EvtRecordTimer;
 EVT_VHF_ASYNC_OPERATION AppleSpi3EvtVhfGetFeature;
 EVT_VHF_ASYNC_OPERATION AppleSpi3EvtVhfSetFeature;
 EVT_VHF_ASYNC_OPERATION AppleSpi3EvtVhfWriteReport;

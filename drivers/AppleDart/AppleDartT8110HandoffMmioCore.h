@@ -152,11 +152,18 @@ int ntasi_dart_t8110_handoff_invalidate_range(
 #define NTASI_DART_T8020_HANDOFF_TTBR_ADDR_MASK 0x7fffffffu
 #define NTASI_DART_T8020_HANDOFF_TTBR_SHIFT 12u
 #define NTASI_DART_T8020_HANDOFF_PA_WIDTH 36u
+#define NTASI_DART_T6000_HANDOFF_PA_WIDTH 42u
 #define NTASI_DART_T8020_HANDOFF_SID_COUNT 16u
 #define NTASI_DART_T8020_HANDOFF_MAX_SID 15u
 #define NTASI_DART_T8020_HANDOFF_ROOT_ENTRIES 128u
 
 int ntasi_dart_t8020_handoff_attach(
+    struct ntasi_dart_t8110_handoff_snapshot *snapshot,
+    const struct ntasi_dart_t8110_handoff_mmio_io *io, uint32_t sid);
+
+/* T6000 (dart,t6000, M1 Pro/Max/Ultra): same register layout, 32-bit IAS,
+ * and STREAM_COMMAND TLBI as T8020, but 42-bit OAS (e.g. 0x10ffff04000). */
+int ntasi_dart_t6000_handoff_attach(
     struct ntasi_dart_t8110_handoff_snapshot *snapshot,
     const struct ntasi_dart_t8110_handoff_mmio_io *io, uint32_t sid);
 

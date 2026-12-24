@@ -66,6 +66,7 @@ sources=(
     "$driver/AppleDartAcpiDiscoveryCore.c"
     "$driver/AppleDartCore.c"
     "$driver/AppleDartRuntimeCore.c"
+    "$driver/AppleDartT6000DomainCore.c"
     "$driver/AppleDartT8110DomainCore.c"
     "$driver/AppleDartWirelessCore.c"
     "$driver/AppleDartWirelessHandoffCore.c"

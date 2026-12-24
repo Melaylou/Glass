@@ -1225,7 +1225,8 @@ NtasiResolvePinnedKernel(PNTASI_AIC_CONTEXT Context)
     for (Index = 0; Index < RTL_NUMBER_OF(gKernelIdentities); ++Index) {
         const NTASI_KERNEL_IDENTITY *Candidate = &gKernelIdentities[Index];
 
-        if (Vbar < Candidate->VectorsRva) {
+        if (Vbar < Candidate->VectorsRva ||
+            ((Vbar - Candidate->VectorsRva) & UINT64_C(0x1fffff)) != 0) {
             continue;
         }
         KernelBase =
@@ -1889,6 +1890,15 @@ static ULONG NtasiIpiClassPriority(ULONG IpiClass)
     return Priority != 0 ? Priority : 14u;
 }
 
+static ULONG NtasiGtdtVirtualTimerLine(PNTASI_AIC_CONTEXT Context)
+{
+    if (Context != NULL && Context->GtdtVirtualTimerLine >= 16u &&
+        Context->GtdtVirtualTimerLine < 32u) {
+        return Context->GtdtVirtualTimerLine;
+    }
+    return NTASI_GIC_GTDT_VIRTUAL_LINE;
+}
+
 static ULONG NtasiLocalRequestPriority(PNTASI_AIC_CONTEXT Context)
 {
     ULONG Priority;
@@ -1896,7 +1906,7 @@ static ULONG NtasiLocalRequestPriority(PNTASI_AIC_CONTEXT Context)
     if (Context == NULL) {
         return 13u;
     }
-    Priority = Context->LinePriority[NTASI_GIC_GTDT_VIRTUAL_LINE];
+    Priority = Context->LinePriority[NtasiGtdtVirtualTimerLine(Context)];
     return Priority != 0 ? Priority : 13u;
 }
 
@@ -2350,13 +2360,17 @@ static VOID NtasiResetForwardingState(VOID)
 static BOOLEAN
 NtasiTimerBridgeIsDeliverable(PNTASI_AIC_CONTEXT Context, ULONG Cpu)
 {
+    ULONG VirtLine;
     ULONG Priority;
 
-    if (Context == NULL || Cpu >= NTASI_AIC_MAX_CPUS ||
-        !NtasiLineIsEnabled(Context, NTASI_GIC_GTDT_VIRTUAL_LINE)) {
+    if (Context == NULL || Cpu >= NTASI_AIC_MAX_CPUS) {
         return FALSE;
     }
-    Priority = Context->LinePriority[NTASI_GIC_GTDT_VIRTUAL_LINE];
+    VirtLine = NtasiGtdtVirtualTimerLine(Context);
+    if (!NtasiLineIsEnabled(Context, VirtLine)) {
+        return FALSE;
+    }
+    Priority = Context->LinePriority[VirtLine];
     /* Preserve the existing fail-open rule until Windows publishes a usable
      * priority for the cached GTDT line. */
     return Priority == 0 ||
@@ -3851,6 +3865,14 @@ static VOID NtasiPublishAliasSnapshot(PNTASI_AIC_CONTEXT Context)
     gNtasiAliasSnapshotCount = Count;
 }
 
+/* The registration check accepts one doorbell address and data base. */
+_Static_assert(NTASI_AIC2_T6001_MSI_ADDRESS == NTASI_AIC2_T6020_MSI_ADDRESS &&
+                   NTASI_AIC3_T6031_MSI_ADDRESS == NTASI_AIC2_T6020_MSI_ADDRESS,
+               "MSI profiles must share the doorbell address");
+_Static_assert(NTASI_AIC2_T6001_MSI_DATA == NTASI_AIC2_T6020_MSI_DATA &&
+                   NTASI_AIC3_T6031_MSI_DATA == NTASI_AIC2_T6020_MSI_DATA,
+               "MSI profiles must share the data base");
+
 static BOOLEAN NtasiQueryMsiBankProfile(
     PNTASI_AIC_CONTEXT Context,
     uint32_t *MsiFirstOut,
@@ -3969,6 +3991,25 @@ static BOOLEAN NtasiQueryMsiBankProfile(
         }
         return TRUE;
     }
+    /* j316c M1 Max: AicHal/FAILURE-MODES-T6001-MSI.md. */
+    if (ntasi_aic2_is_t6001_m1_max_msi_profile(
+            (uint32_t)Context->Firmware.generation,
+            Context->Firmware.chip_id,
+            Context->Layout.nr_irq) != 0) {
+        if (MsiFirstOut != NULL) {
+            *MsiFirstOut = NTASI_AIC2_T6001_MSI_FIRST;
+        }
+        if (MsiLastOut != NULL) {
+            *MsiLastOut = NTASI_AIC2_T6001_MSI_LAST;
+        }
+        if (NrIrqOut != NULL) {
+            *NrIrqOut = NTASI_AIC2_T6001_NR_IRQ;
+        }
+        if (CarrierMaxOut != NULL) {
+            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
+        }
+        return TRUE;
+    }
     return FALSE;
 }
 
@@ -3993,43 +4034,14 @@ static int NtasiBuildInitialMsiLinePartition(
             RegistrationControllerId, Ranges, Capacity);
     }
 
-    Ranges[0] = (struct ntasi_aic2_hal_line_range){
-        RegistrationControllerId,
-        UINT32_C(4),
-        MsiFirst,
-        NTASI_AIC2_HAL_LINE_STANDARD_PIN,
-        NTASI_AIC2_HAL_LINE_SUBTYPE_NONE,
-        RegistrationControllerId,
-        UINT32_C(4),
-        UINT64_C(0),
-        UINT32_C(0),
-        UINT32_C(0),
-    };
-    Ranges[1] = (struct ntasi_aic2_hal_line_range){
-        RegistrationControllerId,
-        MsiFirst,
-        MsiLast,
-        NTASI_AIC2_HAL_LINE_MSI,
-        NTASI_AIC2_HAL_LINE_SUBTYPE_V2M,
-        RegistrationControllerId,
-        MsiFirst,
-        NTASI_AIC3_T6031_MSI_ADDRESS,
-        NTASI_AIC3_T6031_MSI_DATA,
-        UINT32_C(0),
-    };
-    Ranges[2] = (struct ntasi_aic2_hal_line_range){
-        RegistrationControllerId,
-        MsiLast,
-        NrIrq,
-        NTASI_AIC2_HAL_LINE_STANDARD_PIN,
-        NTASI_AIC2_HAL_LINE_SUBTYPE_NONE,
-        RegistrationControllerId,
-        MsiLast,
-        UINT64_C(0),
-        UINT32_C(0),
-        UINT32_C(0),
-    };
-    return 0;
+    /*
+     * Every other profile (T6031, T6001) shares one MSI doorbell address and
+     * data base; the registration check below accepts only that address.
+     */
+    return ntasi_aic2_build_msi_line_partition(
+        RegistrationControllerId, MsiFirst, MsiLast, NrIrq,
+        NTASI_AIC2_T6020_MSI_ADDRESS, NTASI_AIC2_T6020_MSI_DATA, Ranges,
+        Capacity);
 }
 
 static int NtasiGraftMsiLinePartition(
@@ -4043,7 +4055,6 @@ static int NtasiGraftMsiLinePartition(
     uint32_t MsiLast = 0;
     uint32_t NrIrq = 0;
     uint32_t ExpectedCarrierMax = 0;
-    size_t Index;
 
     if (Ranges == NULL || Count != NTASI_AIC2_T6020_LINE_RANGE_COUNT ||
         !NtasiQueryMsiBankProfile(
@@ -4058,16 +4069,8 @@ static int NtasiGraftMsiLinePartition(
             Ranges, Count, CarrierStandardMax, MatureControllerId);
     }
 
-    if (CarrierStandardMax < Ranges[0].min_line ||
-        CarrierStandardMax >= Ranges[0].max_line) {
-        return -1;
-    }
-    Ranges[0].min_line = CarrierStandardMax;
-    Ranges[0].gsi_base = CarrierStandardMax;
-    for (Index = 0; Index < Count; ++Index) {
-        Ranges[Index].controller_id = MatureControllerId;
-    }
-    return 0;
+    return ntasi_aic2_graft_msi_line_partition(
+        Ranges, Count, CarrierStandardMax, MatureControllerId);
 }
 
 static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
@@ -4084,15 +4087,17 @@ static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
     gNtasiMsiProfileExpectedNrIrq =
         Context->Firmware.chip_id == UINT32_C(0x8103)
             ? NTASI_AIC1_T8103_NR_IRQ
-            : (Context->Firmware.chip_id == UINT32_C(0x6031)
-                   ? NTASI_AIC3_T6031_NR_IRQ
-                   : (Context->Firmware.chip_id == UINT32_C(0x6030)
-                          ? NTASI_AIC3_T6030_NR_IRQ
-                          : (Context->Firmware.chip_id == UINT32_C(0x8122)
-                                 ? NTASI_AIC3_T8122_NR_IRQ
-                                 : (Context->Firmware.chip_id == UINT32_C(0x8152)
-                                        ? NTASI_AIC3_T8152_NR_IRQ
-                                        : NTASI_AIC2_T6020_NR_IRQ))));
+            : (Context->Firmware.chip_id == UINT32_C(0x6001)
+                   ? NTASI_AIC2_T6001_NR_IRQ
+                   : (Context->Firmware.chip_id == UINT32_C(0x6031)
+                          ? NTASI_AIC3_T6031_NR_IRQ
+                          : (Context->Firmware.chip_id == UINT32_C(0x6030)
+                                 ? NTASI_AIC3_T6030_NR_IRQ
+                                 : (Context->Firmware.chip_id == UINT32_C(0x8122)
+                                        ? NTASI_AIC3_T8122_NR_IRQ
+                                        : (Context->Firmware.chip_id == UINT32_C(0x8152)
+                                               ? NTASI_AIC3_T8152_NR_IRQ
+                                               : NTASI_AIC2_T6020_NR_IRQ)))));
     gNtasiMsiProfileGeneration = (ULONG)Context->Firmware.generation;
     gNtasiMsiProfileChipId = (ULONG)Context->Firmware.chip_id;
     gNtasiMsiProfileNrIrq = (ULONG)Context->Layout.nr_irq;
@@ -4109,7 +4114,8 @@ static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
         (((ULONG)Context->Firmware.generation == 1 &&
           Context->Firmware.chip_id == UINT32_C(0x8103)) ||
          ((ULONG)Context->Firmware.generation == 2 &&
-          Context->Firmware.chip_id == UINT32_C(0x6020)) ||
+          (Context->Firmware.chip_id == UINT32_C(0x6020) ||
+           Context->Firmware.chip_id == UINT32_C(0x6001))) ||
          ((ULONG)Context->Firmware.generation == 3 &&
           (Context->Firmware.chip_id == UINT32_C(0x6031) ||
            Context->Firmware.chip_id == UINT32_C(0x6030) ||
@@ -4447,7 +4453,8 @@ NtasiCaptureCarrierLineState(PNTASI_AIC_CONTEXT Context,
      * So apply the mask here too once we own the hardware, using the same
      * admission rule the native path uses.
      */
-    if (Context->Initialized && Context->CarrierRemoved) {
+    if (Context->Initialized && Context->CarrierRemoved &&
+        FlatIrq != NtasiGtdtVirtualTimerLine(Context)) {
         if (Enabled && Context->Layout.has_explicit_target) {
             (VOID)NtasiWriteExplicitTargetCpu(Context, FlatIrq, TargetCpu);
         }
@@ -4830,6 +4837,13 @@ NtasiGraftHighStandardLines(PNTASI_AIC_CONTEXT Context,
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN
+NtasiIsGicCarrierKnownType(ULONG KnownType)
+{
+    return KnownType == InterruptControllerGicV3 ||
+           KnownType == InterruptControllerGicV4;
+}
+
 static NTSTATUS
 NtasiParkAicController(PNTASI_AIC_CONTEXT Context, PVOID CarrierInternalData)
 {
@@ -4918,8 +4932,8 @@ NtasiParkAicController(PNTASI_AIC_CONTEXT Context, PVOID CarrierInternalData)
         NtasiRegisteredPointer(Carrier,
                                NTASI_REGISTERED_INTERNAL_DATA_OFFSET) !=
             CarrierInternalData ||
-        NtasiRegisteredU32(Carrier, NTASI_REGISTERED_KNOWN_TYPE_OFFSET) !=
-            InterruptControllerGicV3 ||
+        !NtasiIsGicCarrierKnownType(
+            NtasiRegisteredU32(Carrier, NTASI_REGISTERED_KNOWN_TYPE_OFFSET)) ||
         *Context->ControllerCount != 2) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
@@ -5110,8 +5124,8 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
         NtasiRegisteredInitializeIo(Ours) != AppleAicInitializeIoUnit ||
         (NtasiRegisteredU32(Ours, NTASI_REGISTERED_CAPABILITIES_OFFSET) &
          NTASI_INTERRUPT_CAP_GENERATE_MESSAGE) != 0 ||
-        NtasiRegisteredU32(Carrier, NTASI_REGISTERED_KNOWN_TYPE_OFFSET) !=
-            InterruptControllerGicV3 ||
+        !NtasiIsGicCarrierKnownType(
+            NtasiRegisteredU32(Carrier, NTASI_REGISTERED_KNOWN_TYPE_OFFSET)) ||
         NtasiRegisteredSetLineState(Carrier) !=
             AppleAicCarrierSetLineState ||
         *SelectedController != Carrier ||
@@ -5648,9 +5662,9 @@ NtasiRemoveSocEntryCarrier(PNTASI_AIC_CONTEXT Context)
         (NtasiRegisteredU32(
              Carrier, NTASI_REGISTERED_KNOWN_TYPE_OFFSET) !=
              InterruptControllerBcm &&
-         NtasiRegisteredU32(
-             Carrier, NTASI_REGISTERED_KNOWN_TYPE_OFFSET) !=
-             InterruptControllerGicV3) ||
+         !NtasiIsGicCarrierKnownType(
+             NtasiRegisteredU32(Carrier,
+                                NTASI_REGISTERED_KNOWN_TYPE_OFFSET))) ||
         NtasiRegisteredU32(Carrier, NTASI_REGISTERED_UNIT_ID_OFFSET) != 0 ||
         (NtasiRegisteredU32(Carrier, NTASI_REGISTERED_FLAGS_OFFSET) & 1) != 0 ||
         *Context->ControllerCount != 2) {
@@ -6249,16 +6263,17 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
      */
     if (Result.flat_irq == NTASI_AIC_LINE_TIMER_VIRT &&
         Context->CarrierRemoved &&
-        NtasiLineIsEnabled(Context, NTASI_GIC_GTDT_VIRTUAL_LINE)) {
+        NtasiLineIsEnabled(Context, NtasiGtdtVirtualTimerLine(Context))) {
+        ULONG VirtLine = NtasiGtdtVirtualTimerLine(Context);
         /*
          * HCR.VI can enter while Windows' software priority threshold still
-         * blocks the cached line 27.  A physical GIC PPI would remain pending
-         * and could not be acknowledged in that state; consuming EVENT(3) and
-         * returning the line anyway loses the tick when KiPlayInterrupt
-         * declines to dispatch it.  Publish the rare collision before
-         * returning spurious.  SetPriority reposts this same live m1n1 timer
-         * generation when the threshold drops.  The immediate recheck closes
-         * a drop that raced this publication.
+         * blocks the cached GTDT virtual timer line.  A physical GIC PPI would
+         * remain pending and could not be acknowledged in that state; consuming
+         * EVENT(3) and returning the line anyway loses the tick when
+         * KiPlayInterrupt declines to dispatch it.  Publish the rare collision
+         * before returning spurious.  SetPriority reposts this same live m1n1
+         * timer generation when the threshold drops.  The immediate recheck
+         * closes a drop that raced this publication.
          */
         if (!NtasiTimerBridgeIsDeliverable(Context, Cpu)) {
             *Active = (struct ntasi_aic_native_active_event){0};
@@ -6272,9 +6287,8 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
         }
         InterlockedExchange(&gNtasiTimerBridgeDeferred[Cpu], 0);
         NTASI_AIC_DIAG_INC(gNtasiAicBridgeCount);
-        *Line = (LONG)NTASI_GIC_GTDT_VIRTUAL_LINE;
-        NTASI_QEMU_TRACE(UINT32_C(0xd3000000) |
-                         NTASI_GIC_GTDT_VIRTUAL_LINE);
+        *Line = (LONG)VirtLine;
+        NTASI_QEMU_TRACE(UINT32_C(0xd3000000) | VirtLine);
         /*
          * Track the bridged virtual-timer tick in Context->Active so this
          * CPU's active running priority reflects CLOCK_LEVEL (13) until
@@ -6286,7 +6300,7 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
          */
         *Active = (struct ntasi_aic_native_active_event){
             .raw_event = Raw,
-            .flat_irq = NTASI_GIC_GTDT_VIRTUAL_LINE,
+            .flat_irq = VirtLine,
             .valid = true,
         };
         Context->ActiveDepth[Cpu] = Depth + 1;
@@ -6652,13 +6666,14 @@ AppleAicSetLineState(PVOID InternalData, INTERRUPT_LINE *Line,
         return STATUS_SUCCESS;
     }
     if (Context->CarrierRemoved &&
-        FlatIrq == NTASI_GIC_GTDT_VIRTUAL_LINE) {
+        FlatIrq == NtasiGtdtVirtualTimerLine(Context)) {
         /*
-         * The preserved Unit-0 timer cache still names the architectural
-         * virtual timer as GIC PPI 27.  Keep that Windows-visible enable bit,
-         * but never treat it as Apple external hardware IRQ 27; the AIC EVENT
-         * callback translates the processor-local virtual-timer sentinel.
-        */
+         * The preserved Unit-0 timer cache names the architectural virtual
+         * timer using the GTDT virtual timer line (fallback PPI 27).  Keep
+         * that Windows-visible enable bit, but never treat it as an Apple
+         * external hardware IRQ; the AIC EVENT callback translates the
+         * processor-local virtual-timer sentinel.
+         */
         Enabled = (State->Flags & NTASI_LINE_STATE_ENABLED) != 0;
         Priority = State->Priority > 15 ? 15 : State->Priority;
         Context->LinePriority[FlatIrq] = (UCHAR)Priority;
@@ -6794,7 +6809,7 @@ AppleAicSetLineState(PVOID InternalData, INTERRUPT_LINE *Line,
         }
 
         if (Enabled && Context->CarrierRemoved &&
-            FlatIrq == NTASI_GIC_GTDT_VIRTUAL_LINE) {
+            FlatIrq == NtasiGtdtVirtualTimerLine(Context)) {
             NTASI_MARK(NTASI_STEP_CARRIER_TIMER_ON);
         }
         return Status;
@@ -7561,6 +7576,24 @@ NtasiRegisterAic(ULONG Handle,
 
     Fadt = (volatile UCHAR *)GetAcpiTable(
         Handle, UINT32_C(0x50434146), NULL, NULL); /* "FACP" */
+    /*
+     * Discover the firmware's published GTDT VirtualTimerGSIV (offset 0x40 in
+     * ACPI 5.0+ GTDT), falling back to 27 if absent or out of PPI range.
+     */
+    {
+        volatile UCHAR *Gtdt = (volatile UCHAR *)GetAcpiTable(
+            Handle, UINT32_C(0x54445447), NULL, NULL); /* "GTDT" */
+        ULONG VirtualTimerGsiv = NTASI_GIC_GTDT_VIRTUAL_LINE;
+
+        if (Gtdt != NULL && NtasiReadU32(Gtdt + 4) >= 68u) {
+            ULONG RawGsiv = NtasiReadU32(Gtdt + 64);
+
+            if (RawGsiv >= 16u && RawGsiv < 32u) {
+                VirtualTimerGsiv = RawGsiv;
+            }
+        }
+        gAic.GtdtVirtualTimerLine = VirtualTimerGsiv;
+    }
     /*
      * The resource group and native payload are already identified by the
      * APPL0008 OSExtensionDatabase binding and validated below.  Requiring

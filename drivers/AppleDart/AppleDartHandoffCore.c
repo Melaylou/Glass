@@ -172,8 +172,10 @@ int ntasi_dart_handoff_init_with_params(
     if (end <= iova_base) {
         return NTASI_DART_HANDOFF_ERR_RANGE;
     }
-    /* T8020 DART has a 32-bit input address space (4 GiB = 128 L1 slots). */
-    if (params == &ntasi_dart_params_t8020 && end > (UINT64_C(1) << 32)) {
+    /* T8020 and T6000 DARTs have a 32-bit input address space (4 GiB = 128 L1 slots). */
+    if ((params == &ntasi_dart_params_t8020 ||
+         params == &ntasi_dart_params_t6000) &&
+        end > (UINT64_C(1) << 32)) {
         return NTASI_DART_HANDOFF_ERR_RANGE;
     }
 

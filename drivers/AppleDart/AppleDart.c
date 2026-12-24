@@ -423,12 +423,22 @@ AppleDartPublishTelemetry(
         Context->WirelessHandoffDescriptor.l1_crc32;
     Context->StartTelemetry.descriptor_msi_l2_crc32 =
         Context->WirelessHandoffDescriptor.msi_l2_crc32;
-    Context->StartTelemetry.inherited_tcr_sid1 =
-        Context->InheritedDomain.tcr_sid1;
-    Context->StartTelemetry.inherited_ttbr_sid1 =
-        Context->InheritedDomain.ttbr_sid1;
-    Context->StartTelemetry.inherited_protect =
-        Context->InheritedDomain.protect;
+    if (Context->DartGeneration == NTASI_DART_GENERATION_T6000) {
+        Context->StartTelemetry.flags |= APPLE_DART_TELEMETRY_FLAG_DART_T6000;
+        Context->StartTelemetry.inherited_tcr_sid1 =
+            Context->InheritedDomainT6000.tcr_sid1;
+        Context->StartTelemetry.inherited_ttbr_sid1 =
+            Context->InheritedDomainT6000.ttbr_sid1[0];
+        Context->StartTelemetry.inherited_protect =
+            Context->InheritedDomainT6000.config;
+    } else {
+        Context->StartTelemetry.inherited_tcr_sid1 =
+            Context->InheritedDomain.tcr_sid1;
+        Context->StartTelemetry.inherited_ttbr_sid1 =
+            Context->InheritedDomain.ttbr_sid1;
+        Context->StartTelemetry.inherited_protect =
+            Context->InheritedDomain.protect;
+    }
 
     status = WdfDeviceOpenRegistryKey(Context->Device, PLUGPLAY_REGKEY_DRIVER,
                                       KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES,
@@ -685,6 +695,9 @@ AppleDartDiscoverAcpiPlan(
     APPLE_DART_ACPI_VALUE reservationBase;
     APPLE_DART_ACPI_VALUE reservationBaseHigh;
     APPLE_DART_ACPI_VALUE reservationSize;
+    APPLE_DART_ACPI_VALUE dartGeneration;
+    uint64_t expectedDartBase;
+    uint64_t expectedDartLength;
     /* Both are initialized here, not just written by the composer: the
      * reservation is composed only if the aperture composed cleanly, so a
      * compiler that cannot see that ordering would otherwise flag
@@ -719,11 +732,36 @@ AppleDartDiscoverAcpiPlan(
                     &reservationBaseHigh);
     APPLE_DART_EVAL(APPLE_DART_ACPI_METHOD_RESERVATION_SIZE, TRUE,
                     &reservationSize);
+    APPLE_DART_EVAL(APPLE_DART_ACPI_METHOD_DART_GENERATION, FALSE,
+                    &dartGeneration);
 
 #undef APPLE_DART_EVAL
 
     Context->AcpiHighHalvesPublished =
         (BOOLEAN)(dartBaseHigh.Present && reservationBaseHigh.Present);
+
+    /*
+     * DRTG absent (every J414s Mu) = T8110. Generation 2 = the j316c T6000 DART
+     * (FAILURE-MODES-T6000.md T1-T3). Anything else fails closed before mapping.
+     */
+    if (!dartGeneration.Present ||
+        dartGeneration.Value == NTASI_DART_GENERATION_T8110) {
+        Context->DartGeneration = NTASI_DART_GENERATION_T8110;
+        expectedDartBase = APPLE_DART_J414S_PCIE0_BASE;
+        expectedDartLength = APPLE_DART_J414S_PCIE0_LENGTH;
+    } else if (dartGeneration.Value == NTASI_DART_GENERATION_T6000) {
+        Context->DartGeneration = NTASI_DART_GENERATION_T6000;
+        expectedDartBase = APPLE_DART_J316C_PCIE0_BASE;
+        expectedDartLength = APPLE_DART_J316C_PCIE0_LENGTH;
+    } else {
+        DART_LOG(DPFLTR_ERROR_LEVEL,
+                 "DRT0 DRTG reports an unknown DART generation %llu\n",
+                 (unsigned long long)dartGeneration.Value);
+        Context->DartGeneration = 0;
+        Context->StartTelemetry.acpi_core_status =
+            NTASI_DART_ACPI_ERR_ARGUMENT;
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
 
     coreStatus = ntasi_dart_acpi_compose_u64(
         dartBase.Value, dartBaseHigh.Present ? 1 : 0, dartBaseHigh.Value,
@@ -765,8 +803,8 @@ AppleDartDiscoverAcpiPlan(
     Context->AcpiPlan.reservation_size = reservationSize.Value;
 
     coreStatus = ntasi_dart_acpi_plan_validate(
-        &Context->AcpiPlan, APPLE_DART_J414S_PCIE0_BASE,
-        APPLE_DART_J414S_PCIE0_LENGTH, APPLE_DART_J414S_PT_CARVEOUT_LENGTH);
+        &Context->AcpiPlan, expectedDartBase, expectedDartLength,
+        APPLE_DART_J414S_PT_CARVEOUT_LENGTH);
     if (coreStatus != NTASI_DART_ACPI_OK) {
         PCSTR reason = ntasi_dart_acpi_status_text(coreStatus);
 
@@ -786,7 +824,7 @@ AppleDartDiscoverAcpiPlan(
          */
         if (!Context->AcpiHighHalvesPublished &&
             (ntasi_dart_acpi_is_truncation_of(dartBase.Value,
-                                              APPLE_DART_J414S_PCIE0_BASE) ||
+                                              expectedDartBase) ||
              coreStatus == NTASI_DART_ACPI_ERR_RESERVATION_TRUNCATED)) {
             DART_LOG(DPFLTR_ERROR_LEVEL,
                      "%s",
@@ -1113,11 +1151,12 @@ AppleDartEvtPrepareHardware(
      * the real m1n1 handoff.
      */
     {
-        int handoffStatus = ntasi_dart_wireless_handoff_validate(
+        int handoffStatus = ntasi_dart_wireless_handoff_validate_generation(
             (const uint8_t *)context->PageTables.Base,
             context->PageTables.Length,
             (uint64_t)context->PageTables.PhysicalBase.QuadPart,
             (uint64_t)context->Dart.PhysicalBase.QuadPart,
+            (uint32_t)context->DartGeneration,
             &context->WirelessHandoffDescriptor);
 
         if (handoffStatus != NTASI_DART_WIRELESS_HANDOFF_OK) {
@@ -1160,10 +1199,23 @@ AppleDartEvtPrepareHardware(
 
         io.context = context;
         io.read32 = AppleDartRead32;
-        domainStatus = ntasi_dart_t8110_domain_validate_inherited(
-            &context->InheritedDomain,
-            &io,
-            discoveredCarveoutBase);
+        if (context->DartGeneration == NTASI_DART_GENERATION_T6000) {
+            /* Read-only: validation never receives a write callback. */
+            struct ntasi_dart_t6000_io t6000Io = {0};
+
+            t6000Io.context = context;
+            t6000Io.read32 = AppleDartRead32;
+            domainStatus = ntasi_dart_t6000_domain_validate_inherited(
+                &context->InheritedDomainT6000, &t6000Io,
+                discoveredCarveoutBase);
+            if (domainStatus == NTASI_DART_T6000_DOMAIN_OK)
+                domainStatus = NTASI_DART_T8110_DOMAIN_OK;
+        } else {
+            domainStatus = ntasi_dart_t8110_domain_validate_inherited(
+                &context->InheritedDomain,
+                &io,
+                discoveredCarveoutBase);
+        }
         tableStatus = ntasi_dart_runtime_validate_inherited_deny_all(
             (const uint64_t *)context->PageTables.Base,
             (size_t)NTASI_DART_PAGE_SIZE * 3u,
@@ -1183,7 +1235,10 @@ AppleDartEvtPrepareHardware(
     }
     AppleDartSetStage(context, APPLE_DART_STAGE_INHERITED_DOMAIN);
 
-    context->DartParams = &ntasi_dart_params_t8110;
+    context->DartParams =
+        context->DartGeneration == NTASI_DART_GENERATION_T6000
+            ? &ntasi_dart_params_t6000
+            : &ntasi_dart_params_t8110;
     context->InventoryReady = TRUE;
     context->InheritedDomainReady = TRUE;
     DART_LOG(DPFLTR_INFO_LEVEL,
@@ -1200,6 +1255,7 @@ AppleDartEvtPrepareHardware(
      * matches the descriptor's l1_crc32, which is why ReleaseHardware must
      * restore it (see AppleDartClientServer.h).
      */
+    context->ClientServer.DartGeneration = context->DartGeneration;
     status = AppleDartClientServerStart(
         &context->ClientServer, (volatile ULONG *)context->Dart.Base,
         context->Dart.Length, context->PageTables.Base,

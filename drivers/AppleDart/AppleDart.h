@@ -8,6 +8,7 @@
 #include "AppleDartAcpiDiscoveryCore.h"
 #include "AppleDartCore.h"
 #include "AppleDartRuntimeCore.h"
+#include "AppleDartT6000DomainCore.h"
 #include "AppleDartT8110DomainCore.h"
 #include "AppleDartTelemetry.h"
 #include "AppleDartWirelessHandoffCore.h"
@@ -26,6 +27,14 @@
  */
 #define APPLE_DART_J414S_PCIE0_BASE 0x0000000594000000ULL
 #define APPLE_DART_J414S_PCIE0_LENGTH 0x00004000UL
+
+/*
+ * j316c (MacBook Pro 16" M1 Max): dart-apcie0 is a T6000-class DART. Address from the ADT
+ * (/arm-io/dart-apcie0 reg, compatible "dart,t6000"); Mu publishes it in DRTB/DRTH and the
+ * generation in DRTG = 2. Pinned exactly like the J414s aperture.
+ */
+#define APPLE_DART_J316C_PCIE0_BASE 0x0000000581008000ULL
+#define APPLE_DART_J316C_PCIE0_LENGTH 0x00004000UL
 
 /*
  * The 64-KiB page-table carveout is NOT a fixed silicon location: m1n1
@@ -76,6 +85,8 @@
 #define APPLE_DART_ACPI_METHOD_RESERVATION_BASE "RSVB"
 #define APPLE_DART_ACPI_METHOD_RESERVATION_BASE_HIGH "RSVH"
 #define APPLE_DART_ACPI_METHOD_RESERVATION_SIZE "RSVS"
+/* Optional. Absent = 1 (T8110, ABI v2). 2 = T6000, ABI v3. */
+#define APPLE_DART_ACPI_METHOD_DART_GENERATION "DRTG"
 
 /*
  * An ACPI method reply holding one integer needs 12 (ACPI_EVAL_OUTPUT_BUFFER
@@ -149,6 +160,9 @@ typedef struct _APPLE_DART_DEVICE_CONTEXT {
      */
     const struct ntasi_dart_params *DartParams;
     struct ntasi_dart_t8110_domain_snapshot InheritedDomain;
+    /* NTASI_DART_GENERATION_T8110 or _T6000, from DRTG. */
+    ULONG DartGeneration;
+    struct ntasi_dart_t6000_domain_snapshot InheritedDomainT6000;
 
     /*
      * The validated wireless-handoff-ABI-v2 descriptor discovered inside

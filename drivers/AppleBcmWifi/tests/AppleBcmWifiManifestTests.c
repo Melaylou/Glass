@@ -225,6 +225,83 @@ TestVerifyRoleHashing(void)
           "VerifyRole rejects a NULL file entry");
 }
 
+/*
+ * j316c (MacBook Pro 16" M1 Max, BCM4387 C2, module madagascar, antenna X3). Values are the
+ * ones macOS loads on the target (FAILURE-MODES-J316C-MANIFEST.md). Variants replace one
+ * substring of this fixture.
+ */
+static const char kJ316cManifestJson[] =
+    "{\"schema_version\": 2, \"machine\": {\"target\": \"J316c\", \"compatible\": \"apple,j316c\", \"board_type\": \"apple,madagascar\"}, "
+    "\"pci\": {\"wifi\": \"14e4:4433\", \"bluetooth\": \"14e4:5f71\", \"chip\": \"BCM4387\"}, "
+    "\"otp\": {\"wifi_chip_revision\": \"C2\", \"wifi_module\": \"TPHN\", \"wifi_vendor\": \"u\", \"wifi_version\": \"4.7\", \"antenna_sku\": \"X3\", \"bluetooth_stepping\": \"C2\", \"bluetooth_vendor\": \"u\"}, "
+    "\"firmware_source\": {\"wifi_family\": \"C-4387__s-C2\"}, \"files\": ["
+    "{\"role\": \"wifi_firmware\", \"path\": \"a.trx\", \"source_name\": \"madagascar.trx\", \"sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\"}, "
+    "{\"role\": \"wifi_nvram\", \"path\": \"a.txt\", \"source_name\": \"P-madagascar-X3_M-TPHN_V-u__m-4.7.txt\", \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\"}, "
+    "{\"role\": \"wifi_clm\", \"path\": \"a.clmb\", \"source_name\": \"madagascar-X3.clmb\", \"sha256\": \"2222222222222222222222222222222222222222222222222222222222222222\"}, "
+    "{\"role\": \"wifi_txcap\", \"path\": \"a.txcb\", \"source_name\": \"madagascar-X3.txcb\", \"sha256\": \"3333333333333333333333333333333333333333333333333333333333333333\"}, "
+    "{\"role\": \"wifi_calibration_msf\", \"path\": \"a.bin\", \"source_name\": \"wifi-calibration-msf.bin\", \"sha256\": \"4444444444444444444444444444444444444444444444444444444444444444\"}, "
+    "{\"role\": \"bluetooth_firmware\", \"path\": \"b.bin\", \"source_name\": \"BCM4387C2_24.2.643.5968_PCIE_macOS_MadagascarES2_CLPC_3ANT_OS_USI_20260715.bin\", \"sha256\": \"5555555555555555555555555555555555555555555555555555555555555555\"}, "
+    "{\"role\": \"bluetooth_ptb\", \"path\": \"b.ptb\", \"source_name\": \"BCM4387C2_DVT_Finalv1_PCIE_macOS_MadagascarES2_CLPC_3ANT_OS_USI_K_R_20210727.ptb\", \"sha256\": \"6666666666666666666666666666666666666666666666666666666666666666\"}, "
+    "{\"role\": \"bluetooth_taurus_bf_calibration\", \"path\": \"c.bin\", \"source_name\": \"bluetooth-taurus-calibration-bf.bin\", \"sha256\": \"7777777777777777777777777777777777777777777777777777777777777777\"}, "
+    "{\"role\": \"bluetooth_taurus_calibration\", \"path\": \"d.bin\", \"source_name\": \"bluetooth-taurus-calibration.bin\", \"sha256\": \"8888888888888888888888888888888888888888888888888888888888888888\"}]}";
+
+/* Parse kJ316cManifestJson with the first occurrence of `from` replaced by `to`. */
+static int
+ParseJ316cVariant(const char *from, const char *to)
+{
+    static char buffer[sizeof(kJ316cManifestJson) + 256];
+    struct apple_bcm_wifi_manifest manifest;
+    char error[APPLE_BCM_WIFI_MANIFEST_ERROR_MAX];
+    const char *at = from ? strstr(kJ316cManifestJson, from) : NULL;
+    size_t prefix;
+
+    if (from == NULL) {
+        memcpy(buffer, kJ316cManifestJson, sizeof(kJ316cManifestJson));
+    } else {
+        CHECK(at != NULL, "j316c variant substring exists in the fixture");
+        if (at == NULL)
+            return -1;
+        prefix = (size_t)(at - kJ316cManifestJson);
+        CHECK(sizeof(kJ316cManifestJson) - strlen(from) + strlen(to) <= sizeof(buffer),
+              "j316c variant fits");
+        memcpy(buffer, kJ316cManifestJson, prefix);
+        memcpy(buffer + prefix, to, strlen(to));
+        strcpy(buffer + prefix + strlen(to), at + strlen(from));
+    }
+    memset(error, 0, sizeof(error));
+    return AppleBcmWifiManifestParse(buffer, strlen(buffer), &manifest, error, sizeof(error));
+}
+
+static void
+TestJ316cManifest(void)
+{
+    CHECK(ParseJ316cVariant(NULL, NULL) == 1, "j316c manifest as macOS loads it is accepted");
+    /* M1 */
+    CHECK(ParseJ316cVariant("\"14e4:4433\"", "\"14e4:4434\"") == 0, "M1 j316c with BCM4388 wifi id");
+    CHECK(ParseJ316cVariant("\"14e4:5f71\"", "\"14e4:5f72\"") == 0, "M1 j316c with J414s bluetooth id");
+    CHECK(ParseJ316cVariant("\"BCM4387\"", "\"BCM4388\"") == 0, "M1 j316c with BCM4388 chip");
+    CHECK(ParseJ316cVariant("\"apple,madagascar\"", "\"apple,tokara\"") == 0, "M1 j316c with tokara board");
+    /* M2 */
+    CHECK(ParseJ316cVariant("C-4387__s-C2", "C-4388__s-C2") == 0, "M2 BCM4388 family on j316c");
+    CHECK(ParseJ316cVariant("C-4387__s-C2", "C-4387__s-B1") == 0, "M2 family revision != OTP revision");
+    /* M3 */
+    CHECK(ParseJ316cVariant("madagascar-X3.clmb", "madagascar.clmb") == 0, "M3 antenna-less CLM");
+    CHECK(ParseJ316cVariant("madagascar-X3.clmb", "madagascar-X2.clmb") == 0, "M3 CLM of another antenna");
+    CHECK(ParseJ316cVariant("madagascar-X3.txcb", "madagascar-X0.txcb") == 0, "M3 TxCap of another antenna");
+    /* M4 */
+    CHECK(ParseJ316cVariant("\"madagascar.trx\"", "\"madagascar-X3.trx\"") == 0, "M4 antenna variant firmware");
+    CHECK(ParseJ316cVariant("\"madagascar.trx\"", "\"tokara.trx\"") == 0, "M4 another board's firmware");
+    /* M5 */
+    CHECK(ParseJ316cVariant("P-madagascar-X3_", "P-hokkaido-X3_") == 0, "M5 NVRAM of another board");
+    CHECK(ParseJ316cVariant("P-madagascar-X3_", "P-madagascar-X2_") == 0, "M5 NVRAM of another antenna");
+    CHECK(ParseJ316cVariant("V-u__m-4.7.txt", "V-u__m-4.5.txt") == 0, "M5 NVRAM of another version");
+    /* M6 */
+    CHECK(ParseJ316cVariant("BCM4387C2_24", "BCM4388C2_24") == 0, "M6 bluetooth firmware for BCM4388");
+    CHECK(ParseJ316cVariant("macOS_MadagascarES2_CLPC_3ANT_OS_USI_20260715", "macOS_TokaraES2_CLPC_3ANT_OS_USI_20260715") == 0,
+          "M6 bluetooth firmware for another board");
+    CHECK(ParseJ316cVariant("BCM4387C2_DVT", "BCM4387B1_DVT") == 0, "M6 bluetooth ptb stepping != OTP");
+}
+
 int
 main(void)
 {
@@ -232,6 +309,7 @@ main(void)
     TestInvalidVariants();
     TestMalformedJsonFailsClosed();
     TestVerifyRoleHashing();
+    TestJ316cManifest();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);

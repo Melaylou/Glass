@@ -85,8 +85,34 @@ int ntasi_dart_wireless_handoff_validate(
     uint64_t dart_physical_base,
     struct ntasi_dart_wireless_handoff_descriptor *out_descriptor)
 {
+    return ntasi_dart_wireless_handoff_validate_generation(
+        carveout, carveout_length, carveout_physical, dart_physical_base,
+        NTASI_DART_GENERATION_T8110, out_descriptor);
+}
+
+int ntasi_dart_wireless_handoff_validate_generation(
+    const uint8_t *carveout,
+    size_t carveout_length,
+    uint64_t carveout_physical,
+    uint64_t dart_physical_base,
+    uint32_t generation,
+    struct ntasi_dart_wireless_handoff_descriptor *out_descriptor)
+{
     struct ntasi_dart_wireless_handoff_descriptor descriptor;
     uint32_t computed_crc;
+    uint16_t expected_version;
+    uint32_t expected_reserved;
+
+    /* ABI v2 (T8110): Reserved must be 0. ABI v3 (T6000): Reserved carries the generation. */
+    if (generation == NTASI_DART_GENERATION_T8110) {
+        expected_version = NTASI_DART_WIRELESS_HANDOFF_VERSION;
+        expected_reserved = 0u;
+    } else if (generation == NTASI_DART_GENERATION_T6000) {
+        expected_version = NTASI_DART_WIRELESS_HANDOFF_VERSION_V3;
+        expected_reserved = NTASI_DART_GENERATION_T6000;
+    } else {
+        return NTASI_DART_WIRELESS_HANDOFF_ERR_ARGUMENT;
+    }
 
     if (carveout == NULL ||
         carveout_length != (size_t)NTASI_DART_WIRELESS_HANDOFF_RESERVATION_SIZE)
@@ -103,7 +129,7 @@ int ntasi_dart_wireless_handoff_validate(
 
     if (descriptor.signature != NTASI_DART_WIRELESS_HANDOFF_SIGNATURE)
         return NTASI_DART_WIRELESS_HANDOFF_ERR_SIGNATURE;
-    if (descriptor.version != NTASI_DART_WIRELESS_HANDOFF_VERSION)
+    if (descriptor.version != expected_version)
         return NTASI_DART_WIRELESS_HANDOFF_ERR_VERSION;
     if (descriptor.structure_size != NTASI_DART_WIRELESS_HANDOFF_STRUCT_SIZE)
         return NTASI_DART_WIRELESS_HANDOFF_ERR_STRUCT_SIZE;
@@ -113,7 +139,7 @@ int ntasi_dart_wireless_handoff_validate(
         return NTASI_DART_WIRELESS_HANDOFF_ERR_SID;
     if (descriptor.page_shift != NTASI_DART_WIRELESS_HANDOFF_PAGE_SHIFT)
         return NTASI_DART_WIRELESS_HANDOFF_ERR_PAGE_SHIFT;
-    if (descriptor.reserved != 0u)
+    if (descriptor.reserved != expected_reserved)
         return NTASI_DART_WIRELESS_HANDOFF_ERR_RESERVED_FIELD;
     if (descriptor.reservation_base != carveout_physical)
         return NTASI_DART_WIRELESS_HANDOFF_ERR_RESERVATION_BASE;

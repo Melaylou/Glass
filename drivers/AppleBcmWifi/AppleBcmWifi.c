@@ -528,6 +528,7 @@ AppleBcmWifiPublishTelemetry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     Context->StartTelemetry.chip_id = Context->ChipCommonId;
     Context->StartTelemetry.window_readback_mismatches =
         (uint32_t)Context->Hardware.WindowReadbackMismatches;
+    AppleBcmWifiHwPublishDpcCounters(Context);
     /*
      * MSGBUF COUNTERS (0.53.0.0). Copied HERE, at publish time, and nowhere
      * else. They are Interlocked LONGs on the hardware block because every

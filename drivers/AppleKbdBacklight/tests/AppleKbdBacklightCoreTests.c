@@ -233,10 +233,39 @@ static void test_brightness_from_cycles_guards(void)
           "full-on clamps to max");
 }
 
+static void test_t6001_contract(void)
+{
+    APPLE_KBL_PLATFORM_LAYOUT layout;
+
+    /* j316c (T6001) ADT: pwm0 0x39B030000, pmgr page 0x28E580000,
+     * SIO 0x180, FPWM0 0x190 (FAILURE-MODES-T6001.md K1, K2). */
+    check(apple_kbl_resource_layout(
+              0x39b030000ull, 0x4000u, 0x28e580000ull, 0x1000u,
+              0u, 0u, &layout),
+          "legacy T6001 page resolves");
+    check(layout.PwmBase == 0x39b030000ull &&
+              layout.LeafPsBase == 0x28e580000ull &&
+              layout.ParentPsBase == 0x28e580000ull &&
+              layout.ParentPsOffset == 0x180u &&
+              layout.LeafPsOffset == 0x190u && layout.HasParent &&
+              !layout.ParentIsSeparateResource,
+          "legacy T6001 layout is exact");
+    check(apple_kbl_resource_layout(
+              0x39b030000ull, 0x4000u, 0x290280000ull, 0x1000u,
+              0u, 0u, &layout) &&
+              layout.ParentPsOffset == 0x1c0u && layout.LeafPsOffset == 0x1e8u,
+          "T6020 page still selects T6020 offsets");
+    check(!apple_kbl_resource_layout(
+              0x39b030000ull, 0x4000u, 0x28e580000ull, 0x190u,
+              0u, 0u, &layout),
+          "T6001 page too short for FPWM0 is refused");
+}
+
 int main(void)
 {
     test_register_contract();
     test_platform_contract();
+    test_t6001_contract();
     test_duty();
     test_cycles_j414s_vectors();
     test_cycles_guards();

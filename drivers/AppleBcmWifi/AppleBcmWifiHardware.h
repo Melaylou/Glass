@@ -1482,6 +1482,11 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
     volatile LONG InterruptsClaimed;
     volatile LONG InterruptsSpurious;
     volatile LONG DpcRuns;
+    /* Port from feat/j316c-bringup (d7e0717d, FAILURE-MODES-MSI-DPC-PASSIVE P7):
+     * refused buffer reposts and DPC drains handed to the PASSIVE poll timer. */
+    volatile LONG EventRepostRefused;
+    volatile LONG RxRepostRefused;
+    volatile LONG MsiDpcDeferred;
     volatile LONG LastMailboxStatus;
     /*
      * THE SINGLE-DRAINER TOKEN (0.32.0.0). 0 = free, 1 = a sweep is in
@@ -1909,6 +1914,11 @@ NTSTATUS AppleBcmWifiHwCreateTxFlowRing(
 
 /* Quiesce: mask interrupts, mark the rings dead. Safe at any stage. */
 VOID AppleBcmWifiHwStop(struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+
+/* Publish EventRepostRefused, RxRepostRefused, and MsiDpcDeferred to the
+ * driver Parameters key (PASSIVE_LEVEL only). */
+VOID AppleBcmWifiHwPublishDpcCounters(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
 /*
  * The release-time F0-scoped quiesce reset (0.69.0.0): leave function 0 in

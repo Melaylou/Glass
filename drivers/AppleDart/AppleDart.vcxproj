@@ -63,6 +63,7 @@
     <ClCompile Include="AppleDartAcpiDiscoveryCore.c" />
     <ClCompile Include="AppleDartCore.c" />
     <ClCompile Include="AppleDartRuntimeCore.c" />
+    <ClCompile Include="AppleDartT6000DomainCore.c" />
     <ClCompile Include="AppleDartT8110DomainCore.c" />
     <ClCompile Include="AppleDartWirelessCore.c" />
     <ClCompile Include="AppleDartWirelessHandoffCore.c" />
@@ -73,6 +74,7 @@
     <ClInclude Include="AppleDartAcpiDiscoveryCore.h" />
     <ClInclude Include="AppleDartCore.h" />
     <ClInclude Include="AppleDartRuntimeCore.h" />
+    <ClInclude Include="AppleDartT6000DomainCore.h" />
     <ClInclude Include="AppleDartT8110DomainCore.h" />
     <ClInclude Include="AppleDartTelemetry.h" />
     <ClInclude Include="AppleDartWirelessCore.h" />

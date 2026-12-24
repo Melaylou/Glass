@@ -160,11 +160,83 @@ AppleDartClientWriteIsPermitted(ULONG Offset, ULONG Value)
  * its own release barrier first regardless, mirroring m1n1's dma_wmb().
  */
 static int
+AppleDartT6000Read32(void *Context, uint32_t Offset, uint32_t *Value)
+{
+    PAPPLE_DART_CLIENT_SERVER server = (PAPPLE_DART_CLIENT_SERVER)Context;
+
+    if (Offset + sizeof(ULONG) > server->DartRegisterLength)
+        return -1;
+    *Value = READ_REGISTER_ULONG(
+        (volatile ULONG *)((PUCHAR)server->DartRegisters + Offset));
+    return 0;
+}
+
+static int
+AppleDartT6000Write32(void *Context, uint32_t Offset, uint32_t Value)
+{
+    PAPPLE_DART_CLIENT_SERVER server = (PAPPLE_DART_CLIENT_SERVER)Context;
+
+    if (Offset + sizeof(ULONG) > server->DartRegisterLength)
+        return -1;
+    WRITE_REGISTER_ULONG(
+        (volatile ULONG *)((PUCHAR)server->DartRegisters + Offset), Value);
+    return 0;
+}
+
+static void
+AppleDartT6000Barrier(void *Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    KeMemoryBarrier();
+}
+
+static void
+AppleDartT6000Stall(void *Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    KeStallExecutionProcessor(APPLE_DART_CLIENT_TLB_POLL_MICROSECONDS);
+}
+
+/*
+ * T6000 (j316c dart-apcie0): select SID 1, invalidate, poll BUSY. The only two
+ * writes are enforced by ntasi_dart_t6000_write_is_permitted() (host-tested).
+ */
+static int
+AppleDartClientFlushSid1T6000(PAPPLE_DART_CLIENT_SERVER Server)
+{
+    struct ntasi_dart_t6000_io io;
+    int status;
+
+    io.context = Server;
+    io.read32 = AppleDartT6000Read32;
+    io.write32 = AppleDartT6000Write32;
+    io.barrier = AppleDartT6000Barrier;
+    io.stall = AppleDartT6000Stall;
+    status = ntasi_dart_t6000_flush_sid1(&io,
+                                         APPLE_DART_CLIENT_TLB_POLL_ATTEMPTS);
+    if (status == NTASI_DART_T6000_DOMAIN_OK) {
+        Server->FlushCount++;
+        return NTASI_DART_CLIENT_OK;
+    }
+    DARTSRV_LOG(DPFLTR_ERROR_LEVEL,
+                "T6000 SID-1 invalidate failed (status=%d); the SID-1 domain "
+                "may now be serving stale translations -- failing closed\n",
+                status);
+    return status == NTASI_DART_T6000_DOMAIN_ERR_TIMEOUT
+               ? NTASI_DART_CLIENT_ERR_TLB_TIMEOUT
+               : NTASI_DART_CLIENT_ERR_NOT_READY;
+}
+
+static int
 AppleDartClientFlushSid1(PAPPLE_DART_CLIENT_SERVER Server)
 {
     ULONG attempt;
 
     if (Server->DartRegisters == NULL)
+        return NTASI_DART_CLIENT_ERR_NOT_READY;
+    if (Server->DartGeneration == NTASI_DART_GENERATION_T6000)
+        return AppleDartClientFlushSid1T6000(Server);
+    if (Server->DartGeneration != NTASI_DART_GENERATION_T8110)
         return NTASI_DART_CLIENT_ERR_NOT_READY;
     if (NTASI_DART_T8110_TLB_COMMAND_OFFSET + sizeof(ULONG) >
         Server->DartRegisterLength)
