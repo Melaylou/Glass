@@ -22,6 +22,7 @@
 #include "AppleAgxWddm.h"
 #include <ntstrsafe.h>
 #include "agxw_agx3_boot.h"
+#include "agxw_g15_boot.h"
 #include "agxw_agx3_bundle.h"
 #include "agxw_agx3_job.h"
 #include "agxw_agx3_pmc.h"
@@ -123,6 +124,7 @@ struct agxw_g17_platform
     ULONG render_gpc_perf;
     ULONG render_pb_blocks;
     ULONG render_pipeline_depth;
+    ULONG render_doorbell_low;
     struct agxw_g17_prewarm prewarm;
     struct agxw_g17_boot boot;
 };
@@ -840,10 +842,29 @@ static void AgxwG17OnPowerState(void *Context, uint32_t PoweredOn)
 
 /* ---- Timing and barriers ------------------------------------------------------------ */
 
+/* Armed probe only: the boot core's waits sleep here, so the trace so far is
+ * written and flushed at most every AGXW_G17_LIVE_PERIOD of interrupt time. A
+ * probe that resets the machine then still leaves its last trace behind. */
+#define AGXW_G17_LIVE_PERIOD 1000000LL /* 100 ms in 100 ns units */
+static struct agxw_g17_platform *volatile g_AgxwG17Live;
+static LONGLONG g_AgxwG17LiveLast;
+static VOID AgxwG17PersistLive(struct agxw_g17_platform *P, ULONG Step);
+
 static void AgxwG17Sleep(void *Context, uint32_t Us)
 {
     LARGE_INTEGER interval;
-    AGXW_UNUSED(Context);
+    struct agxw_g17_platform *p = (struct agxw_g17_platform *)Context;
+    LONGLONG now;
+
+    if (p != NULL && p == g_AgxwG17Live && KeGetCurrentIrql() == PASSIVE_LEVEL)
+    {
+        now = (LONGLONG)KeQueryInterruptTime();
+        if (now - g_AgxwG17LiveLast >= AGXW_G17_LIVE_PERIOD)
+        {
+            g_AgxwG17LiveLast = now;
+            AgxwG17PersistLive(p, 4u);
+        }
+    }
     interval.QuadPart = -(LONGLONG)Us * 10;
     (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
 }
@@ -1429,6 +1450,9 @@ static VOID AgxwG17PrewarmQueue(struct agxw_g17_platform *P)
 
 /* ---- Evidence --------------------------------------------------------------------- */
 
+/* AGXW_G17_STATUS_NOT_ARMED (below): the unarmed probe outcome. */
+#define AGXW_G17_STATUS_NOT_ARMED_VALUE STATUS_DEVICE_NOT_READY
+
 static VOID AgxwG17Persist(PAGXW_ADAPTER Adapter, const struct agxw_g17_platform *P,
                            NTSTATUS Outcome)
 {
@@ -1439,6 +1463,19 @@ static VOID AgxwG17Persist(PAGXW_ADAPTER Adapter, const struct agxw_g17_platform
     if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject,
                                             PLUGPLAY_REGKEY_DRIVER, KEY_WRITE, &key)))
         return;
+    /* An unarmed start (every boot) records only its own outcome and the resources, so the
+     * last armed run's trace, outcome, clock check and waits survive the next boots. */
+    if (Outcome == AGXW_G17_STATUS_NOT_ARMED_VALUE)
+    {
+        RtlInitUnicodeString(&name, L"AgxwBootResources");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->resources,
+                            sizeof(P->resources));
+        RtlInitUnicodeString(&name, L"AgxwUnarmedOutcome");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &outcome, sizeof(outcome));
+        (VOID)ZwFlushKey(key);
+        ZwClose(key);
+        return;
+    }
     RtlInitUnicodeString(&name, L"AgxwBootTrace");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.trace,
                         sizeof(P->boot.trace));
@@ -1451,6 +1488,27 @@ static VOID AgxwG17Persist(PAGXW_ADAPTER Adapter, const struct agxw_g17_platform
     RtlInitUnicodeString(&name, L"AgxwCounterCheck");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.clock, sizeof(P->boot.clock));
     /* Every wait's figures on success as well as on expiry. */
+    RtlInitUnicodeString(&name, L"AgxwWaits");
+    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.waits, sizeof(P->boot.waits));
+    (VOID)ZwFlushKey(key);
+    ZwClose(key);
+}
+
+/* Armed checkpoints: AgxwBootStep (1 admitted, 2 mapped, 3 core entered, 4 inside a
+ * core wait) and the trace so far, flushed. Persist overwrites the trace at the end. */
+static VOID AgxwG17PersistLive(struct agxw_g17_platform *P, ULONG Step)
+{
+    HANDLE key = NULL;
+    UNICODE_STRING name;
+
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(P->adapter->PhysicalDeviceObject,
+                                            PLUGPLAY_REGKEY_DRIVER, KEY_WRITE, &key)))
+        return;
+    RtlInitUnicodeString(&name, L"AgxwBootStep");
+    (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &Step, sizeof(Step));
+    RtlInitUnicodeString(&name, L"AgxwBootTrace");
+    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.trace,
+                        sizeof(P->boot.trace));
     RtlInitUnicodeString(&name, L"AgxwWaits");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.waits, sizeof(P->boot.waits));
     (VOID)ZwFlushKey(key);
@@ -1812,6 +1870,12 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
         RtlInitUnicodeString(&name, L"AgxwPerfPolicyApplied");
         (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &applied, sizeof(applied));
     }
+    if (P->job != NULL && P->job->c26.magic == AGXW_G17_JOB_C26_MAGIC)
+    {
+        RtlInitUnicodeString(&name, L"AgxwC26Locator");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->job->c26,
+                            sizeof(P->job->c26));
+    }
     if (P->stopped.magic == AGXW_G17_STOPPED_MAGIC)
     {
         ULONG fInfoLo = (ULONG)(P->stopped.gmmu_fault_info & 0xffffffffu);
@@ -1829,7 +1893,8 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
         RtlInitUnicodeString(&name, L"AgxwFaultAddrHi");
         (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fAddrHi, sizeof(fAddrHi));
     }
-    if (P->job != NULL && P->job->faulted)
+    if (P->job != NULL &&
+        (P->job->faulted || *(const uint32_t *)P->job->word_scan_buf == 0x4644564du))
     {
         ULONG fGen = P->job->submitted_generation != 0u ? P->job->submitted_generation
                                                         : P->job->generation;
@@ -1846,7 +1911,7 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
         if (*(const uint32_t *)P->job->word_scan_buf == 0x4644564du)
         {
             RtlInitUnicodeString(&name, L"AgxwFaultVdm");
-            (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)P->job->word_scan_buf, 2048u);
+            (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)P->job->word_scan_buf, 4096u);
         }
     }
     if (P->job != NULL && P->job->generation_count != 0u)
@@ -1935,6 +2000,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
      * GPU firmware & memory fabric run at full speed instead of idle floor.
      * Overridable via driver-key DWORD AgxwPmcFloor (0 = off, 1 = on).
      * T6031 (J516c) has no T8142 PMC voter window; keep pmc_floor = 0. */
+    AgxwG17PersistLive(p, 1u);
     p->pmc_floor = p->config.is_g15c != 0u ? 0u : 1u;
     if (p->config.is_g15c == 0u &&
         AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwPmcFloor", &value))
@@ -1945,6 +2011,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         AgxwG17Persist(Adapter, p, status);
         return status;
     }
+    AgxwG17PersistLive(p, 2u);
     if (Adapter->J813InterruptCount != 0u)
     {
         AGXW_G17_IRQ_RING *rings = (AGXW_G17_IRQ_RING *)ExAllocatePool2(
@@ -2025,6 +2092,11 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
             value = AGXW_G17_JOB_MAX_INFLIGHT;
         p->render_pipeline_depth = value;
     }
+    /* Work doorbell low byte (priority << 2 | pipe); the job core keeps the
+     * M5 form 0xa unless this names another pipe of priority 2 (0x8..0xb). */
+    p->render_doorbell_low = 0u;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwJobDoorbellLow", &value))
+        p->render_doorbell_low = value;
     bound = ops;
     bound.context = p;
     bound.counter = AgxwG17CounterPhysical;
@@ -2038,7 +2110,11 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
      * completion uses hardware IRQs (AIC 1126/1130) and EX_TIMER_HIGH_RESOLUTION,
      * so releasing the global override avoids pinning Windows to 2000 Hz ticks. */
     (VOID)ExSetTimerResolution(5000u, TRUE);
+    AgxwG17PersistLive(p, 3u);
+    g_AgxwG17LiveLast = (LONGLONG)KeQueryInterruptTime();
+    g_AgxwG17Live = p;
     result = agxw_g17_boot_run(&p->boot, &bound, &p->config);
+    g_AgxwG17Live = NULL;
     (VOID)ExSetTimerResolution(0u, FALSE);
     status = result == AGXW_G17_BOOT_OK ? AGXW_G17_STATUS_RUNNING : AGXW_G17_STATUS_FAILED;
     AgxwG17Persist(Adapter, p, status);
@@ -2185,7 +2261,8 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
                                               NULL /* the boot's triangle runs no compute */,
                                               0u,
                                               0u,
-                                              1u};
+                                              1u,
+                                              p->render_doorbell_low};
             struct agxw_g17_pmc_ops pmcOps = {p, AgxwG17PmcRead32, AgxwG17PmcWrite32};
             /* PMC items 1-7: capture always; raise only when asked, for the jobs. */
             agxw_g17_pmc_init(&p->pmc, (p->pmc_windows[0] && p->pmc_windows[1]) ? &pmcOps : NULL);
@@ -2372,8 +2449,8 @@ NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 
     /* Capture faulted stopped-register state (including GMMU FAULT_INFO at
      * SGX+0xd8c0) after ASC halt and before PMGR_GFX power-gating clears it.
      * Skip on G17+ where GFX1 idle power-gating can clock-gate SGX +0x21168. */
-    if (p->boot.faulted && p->boot.config.is_g15c != 0u &&
-        p->stopped.magic != AGXW_G17_STOPPED_MAGIC)
+    if (p->boot.config.is_g15c != 0u &&
+        (p->boot.faulted || agxw_g15_boot_has_fault_snapshot(&p->boot)))
         agxw_g17_boot_read_stopped(&p->boot, &p->stopped);
     if (agxw_g17_boot_gpu_off(&p->boot, &r) != 0) {
         *Step = r.step != 0u ? r.step : AGXW_G17_GPU_OFF_STEP_FW_STOP;
@@ -2417,6 +2494,12 @@ PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter)
     return p != NULL ? &p->render : NULL;
 }
 
+PAGXW_ADAPTER AgxwG17SessionPlatformAdapter(void *PlatformContext)
+{
+    struct agxw_g17_platform *p = (struct agxw_g17_platform *)PlatformContext;
+    return p != NULL ? p->adapter : NULL;
+}
+
 BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops)
 {
     struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
@@ -2434,6 +2517,7 @@ BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops
     Ops->pb_block_count = p->render_pb_blocks;
     Ops->split_promote_us = p->render_split_promote_us;
     Ops->max_inflight = p->render_pipeline_depth != 0u ? p->render_pipeline_depth : 1u;
+    Ops->doorbell_low = p->render_doorbell_low;
     return TRUE;
 }
 
@@ -2586,8 +2670,8 @@ VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, L
         return;
     if (Job != NULL)
         p->job = Job;
-    if (p->boot.faulted && p->boot.config.is_g15c != 0u &&
-        p->stopped.magic != AGXW_G17_STOPPED_MAGIC)
+    if (p->boot.config.is_g15c != 0u &&
+        (p->boot.faulted || agxw_g15_boot_has_fault_snapshot(&p->boot)))
         agxw_g17_boot_read_stopped(&p->boot, &p->stopped);
     AgxwG17Persist(Adapter, p, p->boot.running && !p->boot.faulted ? AGXW_G17_STATUS_RUNNING
                                                                     : AGXW_G17_STATUS_FAILED);

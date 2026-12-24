@@ -5,6 +5,28 @@
 
 /* ---- SoC OPP & SMC Sensor Tables ----------------------------------------- */
 
+/* T8103 (Apple M1 / J313, J293, J274, J456) cluster OPP ladders.
+ * Matches Linux t8103.dtsi (ecluster_opp 1..5, pcluster_opp 1..12 non-turbo;
+ * opp13..15 3096..3204 MHz require CPU deep-sleep core-count gating). */
+static const uint32_t kT8103EcpuMhz[6] = {
+    0u, 600u, 972u, 1332u, 1704u, 2064u
+};
+static const uint32_t kT8103PcpuMhz[13] = {
+    0u,    600u,  828u,  1056u, 1284u, 1500u, 1728u,
+    1956u, 2184u, 2388u, 2592u, 2772u, 2988u
+};
+static const char kT8103DieKeys[5][4] = {
+    { 'T', 'p', '0', '1' },
+    { 'T', 'p', '0', '5' },
+    { 'T', 'p', '0', '9' },
+    { 'T', 'g', '0', '5' },
+    { 'T', 'g', '0', 'f' },
+};
+static const char kT8103SkinKeys[2][4] = {
+    { 'T', 's', '0', 'P' },
+    { 'T', 's', '0', 'S' },
+};
+
 /* T8152 (Apple M6 / J804) cluster OPP ladders. Index 0 unused; state 1 = 300 MHz;
  * states 2..8 (ECPU0) and 2..21 (PCPU0) match ADT voltage-states1/5-sram. */
 static const uint32_t kT8152EcpuMhz[9] = {
@@ -56,9 +78,9 @@ static const uint32_t kT6031PcpuMhz[22] = {
     3624u, 3708u, 3780u, 3864u, 3960u, 4056u
 };
 static const char kT6031DieKeys[10][4] = {
-    { 'T', 'f', '0', '6' }, { 'T', 'f', '1', '6' },
-    { 'T', 'f', '2', '6' }, { 'T', 'f', '3', '6' },
-    { 'T', 'f', '4', '6' }, { 'T', 'g', '0', '4' },
+    { 'T', 'V', 'D', '0' }, { 'T', 'p', '0', 'b' },
+    { 'T', 'p', '2', 'A' }, { 'T', 'f', '0', '4' },
+    { 'T', 'f', '4', '4' }, { 'T', 'g', '0', '4' },
     { 'T', 'g', '0', 'C' }, { 'T', 'g', '1', '6' },
     { 'T', 'g', '2', '1' }, { 'T', 'g', '3', '3' },
 };
@@ -232,10 +254,134 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8152 = {
     },
 };
 
+static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8103 = {
+    .ChipId = 0x8103u,
+    .Name = "Apple M1 (T8103)",
+    .DomainCount = 2u,
+    .MaxCpus = 8u,
+    .HasStatusCurPs = false,
+    .HasDesired2 = true,
+    .AcpiPathKind = AppleCpuFreqAcpiPathCluCpu,
+    .Domains = {
+        {
+            .Name = "ECPU0",
+            .BasePa = UINT64_C(0x210E20000),
+            .FirstCpuUid = 0u,
+            .Members = 4u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 5u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 6u,
+            .StateMhz = kT8103EcpuMhz,
+            .ThermalMaxState = { 5u, 4u, 3u, 2u },
+        },
+        {
+            .Name = "PCPU0",
+            .BasePa = UINT64_C(0x211E20000),
+            .FirstCpuUid = 4u,
+            .Members = 4u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 12u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 13u,
+            .StateMhz = kT8103PcpuMhz,
+            .ThermalMaxState = { 12u, 10u, 8u, 6u },
+        },
+    },
+    .Thermal = {
+        .DieWarmUpDc = 880,  .DieWarmDnDc = 840,
+        .DieHotUpDc  = 930,  .DieHotDnDc  = 890,
+        .DieCritUpDc = 970,  .DieCritDnDc = 930,
+        .UseSkinTemp = true,
+        .SkinWarmUpDc = 480, .SkinWarmDnDc = 450,
+        .SkinHotUpDc  = 520, .SkinHotDnDc  = 490,
+        .SkinCritUpDc = 560, .SkinCritDnDc = 530,
+        .DieSmcKeyCount = 5u,
+        .DieSmcKeys = kT8103DieKeys,
+        .SkinSmcKeyCount = 2u,
+        .SkinSmcKeys = kT8103SkinKeys,
+    },
+};
+
+static const uint32_t kT6000EcpuMhz[6] = {
+    0u, 600u, 972u, 1332u, 1704u, 2064u
+};
+static const uint32_t kT6000PcpuMhz[16] = {
+    0u, 600u, 828u, 1056u, 1296u, 1524u, 1752u, 1980u,
+    2208u, 2448u, 2676u, 2904u, 3036u, 3132u, 3168u, 3228u
+};
+
+static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6000 = {
+    .ChipId = 0x6000u,
+    .Name = "Apple M1 Pro (T6000)",
+    .DomainCount = 3u,
+    .MaxCpus = 10u,
+    .HasStatusCurPs = false,
+    .HasDesired2 = true,
+    .AcpiPathKind = AppleCpuFreqAcpiPathDieCl0C0,
+    .Domains = {
+        {
+            .Name = "ECPU0",
+            .BasePa = UINT64_C(0x210E20000),
+            .FirstCpuUid = 0u,
+            .Members = 2u,
+            .MinState = 1u,
+            .LowestNonlinearState = 1u,
+            .MaxState = 5u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 6u,
+            .StateMhz = kT6000EcpuMhz,
+            .ThermalMaxState = { 5u, 4u, 3u, 2u },
+        },
+        {
+            .Name = "PCPU0",
+            .BasePa = UINT64_C(0x211E20000),
+            .FirstCpuUid = 2u,
+            .Members = 4u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 15u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 16u,
+            .StateMhz = kT6000PcpuMhz,
+            .ThermalMaxState = { 15u, 12u, 9u, 6u },
+        },
+        {
+            .Name = "PCPU1",
+            .BasePa = UINT64_C(0x212E20000),
+            .FirstCpuUid = 6u,
+            .Members = 4u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 15u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 16u,
+            .StateMhz = kT6000PcpuMhz,
+            .ThermalMaxState = { 15u, 12u, 9u, 6u },
+        },
+    },
+    .Thermal = {
+        .DieWarmUpDc = 920,  .DieWarmDnDc = 880,
+        .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
+        .DieCritUpDc = 1040, .DieCritDnDc = 1000,
+        .UseSkinTemp = false,
+        .DieSmcKeyCount = 0u,
+        .DieSmcKeys = NULL,
+        .SkinSmcKeyCount = 0u,
+        .SkinSmcKeys = NULL,
+    },
+};
+
 const APPLE_CPUFREQ_SOC_PROFILE *
 AppleCpuFreqProfileForChipId(uint32_t ChipId)
 {
     switch (ChipId) {
+    case 0x6000u:
+        return &kProfileT6000;
+    case 0x8103u:
+        return &kProfileT8103;
     case 0x8152u:
         return &kProfileT8152;
     case 0x8142u:
@@ -344,8 +490,13 @@ AppleCpuFreqEncodePState(
     if ((CurrentReg & APPLE_CPUFREQ_PSTATE_BUSY_BIT) != 0u)
         return false;
 
-    *OutReg = (CurrentReg & ~APPLE_CPUFREQ_PSTATE_STATE_MASK) |
-              APPLE_CPUFREQ_PSTATE_SET_BIT | (uint64_t)DesiredState;
+    uint64_t next = (CurrentReg & ~APPLE_CPUFREQ_PSTATE_STATE_MASK) |
+                    APPLE_CPUFREQ_PSTATE_SET_BIT | (uint64_t)DesiredState;
+    if (Profile->HasDesired2) {
+        next = (next & ~APPLE_CPUFREQ_PSTATE_DESIRED2_MASK) |
+               (((uint64_t)DesiredState & UINT64_C(0xF)) << APPLE_CPUFREQ_PSTATE_DESIRED2_SHIFT);
+    }
+    *OutReg = next;
     return true;
 }
 

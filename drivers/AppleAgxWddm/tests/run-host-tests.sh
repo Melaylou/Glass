@@ -124,8 +124,8 @@ LEGACY_PARITY_NOT_RUN="legacy J414s backing-pool parity: not run, not part of th
 # What a complete run is. A run that does less is a failure, not a pass. The
 # legacy J414s backing-pool parity suite is one more plain suite, counted only
 # when --m1n1-git asks for it (below, after the arguments).
-EXPECTED_PLAIN=34
-EXPECTED_SANITIZE=33
+EXPECTED_PLAIN=36
+EXPECTED_SANITIZE=35
 EXPECTED_SAFETY=2
 
 script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -720,6 +720,13 @@ build_and_run agxw-submit \
 # WDDM may remove an index-zero cross-pipe barrier only after exact paired
 # Event-stamp, queue-record, slot-generation and scheduler-terminal proof.
 # This suite also materializes preserved/elided plans and pins ring order.
+build_and_run agxw-g13-command \
+    -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
+    "$root/tests/AgxwG13CommandTests.c"
+
 build_and_run agxw-barrier-elision \
     -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
     "$root/core/agxw_barrier_elision.c" \
@@ -790,6 +797,15 @@ build_and_run agxw-g17-pipeline \
     "$root/core/agxw_kernel_uat.c" \
     "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
     "$root/tests/AgxwAgx3PipelineTests.c"
+
+build_and_run agxw-agx3-boot-regionc \
+    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    "$root/core/agxw_agx3_boot.c" \
+    "$root/core/agxw_agx3_graph.c" \
+    "$root/core/agxw_g15_boot.c" \
+    "$root/core/agxw_kernel_uat.c" \
+    "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+    "$root/tests/AgxwAgx3BootRegionCTests.c"
 
 # Kernel-API safety gate. Self-tests first: a guard nobody has seen fail is not
 # a guard. Then scans our own sources for the legacy pool family, plain
@@ -993,6 +1009,14 @@ if command -v clang >/dev/null 2>&1; then
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
         "$root/tests/AgxwSubmitTests.c"
 
+    sanitize_and_run agxw-g13-command \
+        -I "$root/core" \
+        -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
+        "$root/tests/AgxwG13CommandTests.c"
+
     sanitize_and_run agxw-barrier-elision \
         -I "$root/core" \
         -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
@@ -1065,6 +1089,16 @@ if command -v clang >/dev/null 2>&1; then
         "$root/core/agxw_kernel_uat.c" \
         "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
         "$root/tests/AgxwAgx3PipelineTests.c"
+
+    sanitize_and_run agxw-agx3-boot-regionc \
+        -I "$root/core" \
+        -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+        "$root/core/agxw_agx3_boot.c" \
+        "$root/core/agxw_agx3_graph.c" \
+        "$root/core/agxw_g15_boot.c" \
+        "$root/core/agxw_kernel_uat.c" \
+        "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+        "$root/tests/AgxwAgx3BootRegionCTests.c"
 else
     echo "FAIL: clang is not on PATH; the $EXPECTED_SANITIZE ASan/UBSan runs cannot run" >&2
 fi

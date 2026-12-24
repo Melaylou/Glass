@@ -22,6 +22,7 @@
 #include <setupapi.h>
 #include <shellapi.h>
 #include <winioctl.h>
+#include <hidsdi.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -88,6 +89,18 @@ static const GUID kMtpGuid = {
     { 0x91u, 0xa6u, 0x5eu, 0x2cu, 0x84u, 0xd0u, 0xb7u, 0x13u }
 };
 
+static const GUID kHidGuid = {
+    0x4d1e55b2u, 0xf16fu, 0x11cfu,
+    { 0x88u, 0xcbu, 0x00u, 0x11u, 0x11u, 0x00u, 0x00u, 0x30u }
+};
+
+#define M6IN_HID_VID                0x1209u
+#define M6IN_HID_PID                0x0001u
+#define M6IN_HID_VENDOR_USAGE_PAGE  0xFF00u
+#define M6IN_HID_VENDOR_USAGE       0x00A1u
+#define M6IN_HID_RID_SETTINGS       0x50u
+#define M6IN_HID_RID_TEST_HAPTIC    0x51u
+
 /* ---- Control IDs & UI styling -------------------------------------------- */
 
 #define ID_SLIDER_KBL    1001
@@ -152,6 +165,8 @@ static HANDLE gKblHandle = INVALID_HANDLE_VALUE;
 static HANDLE gSmcHandle = INVALID_HANDLE_VALUE;
 static HANDLE gCpuHandle = INVALID_HANDLE_VALUE;
 static HANDLE gMtpHandle = INVALID_HANDLE_VALUE;
+static BOOL   gMtpIsHid = FALSE;
+static ULONG  gMtpHidFeatureLen = 0u;
 
 typedef struct _TELEMETRY_SNAPSHOT {
     BOOL  KblOk;
@@ -171,12 +186,18 @@ typedef struct _TELEMETRY_SNAPSHOT {
     float PowerSysW; /* PSTR */
     float PowerDcW;  /* PDTR */
 
-    BOOL  HasFan;    /* FNum >= 1 (MacBook Pro J804 M6) */
+    BOOL  HasFan;    /* FNum >= 1 (MacBook Pro J516c / J804 / J414s) */
+    UINT8 FanCount;  /* 1 or 2 */
     float FanRpm;    /* F0Ac */
     float FanTarget; /* F0Tg */
     float FanMin;    /* F0Mn */
     float FanMax;    /* F0Mx */
-    UINT8 FanMode;   /* F0Md: 0=Auto, 1=Manual */
+    UINT8 FanMode;   /* F0Md: 0=Auto, 1=Manual, 3=System */
+    float Fan1Rpm;   /* F1Ac (dual-fan systems) */
+    float Fan1Target;/* F1Tg */
+    float Fan1Min;   /* F1Mn */
+    float Fan1Max;   /* F1Mx */
+    UINT8 Fan1Mode;  /* F1Md */
 
     BOOL  ChargeLimOk;
     UINT8 ChargeLim80; /* CHWA: 1=80%, 0=100% */
@@ -422,15 +443,116 @@ SmcSetChargeLimit(UINT32 Percent)
         &inBuf, sizeof(inBuf), &outBuf, sizeof(outBuf), &ret, NULL);
 }
 
+static void
+MtpClose(void)
+{
+    if (gMtpHandle != INVALID_HANDLE_VALUE) {
+        CloseHandle(gMtpHandle);
+        gMtpHandle = INVALID_HANDLE_VALUE;
+    }
+    gMtpIsHid = FALSE;
+    gMtpHidFeatureLen = 0u;
+}
+
+static HANDLE
+OpenMtpHidCollection(ULONG *OutFeatureLen)
+{
+    HDEVINFO info = SetupDiGetClassDevsW(
+        &kHidGuid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    SP_DEVICE_INTERFACE_DATA ifData;
+    DWORD idx;
+    HANDLE found = INVALID_HANDLE_VALUE;
+
+    if (info == INVALID_HANDLE_VALUE)
+        return INVALID_HANDLE_VALUE;
+
+    for (idx = 0; ; idx++) {
+        DWORD reqSize = 0;
+        PSP_DEVICE_INTERFACE_DETAIL_DATA_W detail = NULL;
+        HANDLE h = INVALID_HANDLE_VALUE;
+
+        ZeroMemory(&ifData, sizeof(ifData));
+        ifData.cbSize = sizeof(ifData);
+        if (!SetupDiEnumDeviceInterfaces(info, NULL, &kHidGuid, idx, &ifData))
+            break;
+
+        SetupDiGetDeviceInterfaceDetailW(info, &ifData, NULL, 0, &reqSize, NULL);
+        if (reqSize <= sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W))
+            continue;
+
+        detail = (PSP_DEVICE_INTERFACE_DETAIL_DATA_W)HeapAlloc(
+            GetProcessHeap(), HEAP_ZERO_MEMORY, reqSize);
+        if (detail == NULL)
+            continue;
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+
+        if (SetupDiGetDeviceInterfaceDetailW(
+                info, &ifData, detail, reqSize, NULL, NULL)) {
+            h = CreateFileW(
+                detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (h == INVALID_HANDLE_VALUE) {
+                h = CreateFileW(
+                    detail->DevicePath, 0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            }
+        }
+        HeapFree(GetProcessHeap(), 0, detail);
+
+        if (h == INVALID_HANDLE_VALUE)
+            continue;
+
+        HIDD_ATTRIBUTES attrs;
+        ZeroMemory(&attrs, sizeof(attrs));
+        attrs.Size = sizeof(attrs);
+        if (HidD_GetAttributes(h, &attrs) &&
+            attrs.VendorID == M6IN_HID_VID &&
+            attrs.ProductID == M6IN_HID_PID) {
+            PHIDP_PREPARSED_DATA ppd = NULL;
+            if (HidD_GetPreparsedData(h, &ppd) && ppd != NULL) {
+                HIDP_CAPS caps;
+                ZeroMemory(&caps, sizeof(caps));
+                if (HidP_GetCaps(ppd, &caps) == HIDP_STATUS_SUCCESS &&
+                    caps.UsagePage == M6IN_HID_VENDOR_USAGE_PAGE &&
+                    caps.Usage == M6IN_HID_VENDOR_USAGE &&
+                    caps.FeatureReportByteLength >= (USHORT)(1u + sizeof(APPLE_MTP_SETTINGS)) &&
+                    caps.FeatureReportByteLength <= 256u) {
+                    *OutFeatureLen = caps.FeatureReportByteLength;
+                    found = h;
+                }
+                HidD_FreePreparsedData(ppd);
+            }
+        }
+
+        if (found != INVALID_HANDLE_VALUE)
+            break;
+        CloseHandle(h);
+    }
+
+    SetupDiDestroyDeviceInfoList(info);
+    return found;
+}
+
 static BOOL
 MtpEnsureOpen(void)
 {
     if (gMtpHandle != INVALID_HANDLE_VALUE)
         return TRUE;
+    gMtpIsHid = FALSE;
+    gMtpHidFeatureLen = 0u;
     gMtpHandle = OpenFirstDeviceInterface(&kMtpGuid, GENERIC_READ | GENERIC_WRITE);
     if (gMtpHandle == INVALID_HANDLE_VALUE)
         gMtpHandle = OpenFirstDeviceInterface(&kMtpGuid, GENERIC_READ);
-    return gMtpHandle != INVALID_HANDLE_VALUE;
+    if (gMtpHandle != INVALID_HANDLE_VALUE)
+        return TRUE;
+    gMtpHandle = OpenMtpHidCollection(&gMtpHidFeatureLen);
+    if (gMtpHandle != INVALID_HANDLE_VALUE) {
+        gMtpIsHid = TRUE;
+        return TRUE;
+    }
+    return FALSE;
 }
 
 static BOOL
@@ -441,12 +563,26 @@ MtpGetSettings(APPLE_MTP_SETTINGS *OutSettings)
 
     if (!MtpEnsureOpen())
         return FALSE;
+    if (gMtpIsHid) {
+        UCHAR buf[256];
+        if (gMtpHidFeatureLen < 1u + sizeof(s) || gMtpHidFeatureLen > sizeof(buf)) {
+            MtpClose();
+            return FALSE;
+        }
+        ZeroMemory(buf, gMtpHidFeatureLen);
+        buf[0] = M6IN_HID_RID_SETTINGS;
+        if (!HidD_GetFeature(gMtpHandle, buf, gMtpHidFeatureLen)) {
+            MtpClose();
+            return FALSE;
+        }
+        memcpy(OutSettings, buf + 1, sizeof(*OutSettings));
+        return TRUE;
+    }
     ZeroMemory(&s, sizeof(s));
     if (!DeviceIoControl(
             gMtpHandle, IOCTL_APPLE_MTP_GET_SETTINGS,
             NULL, 0, &s, sizeof(s), &ret, NULL) || ret < sizeof(s)) {
-        CloseHandle(gMtpHandle);
-        gMtpHandle = INVALID_HANDLE_VALUE;
+        MtpClose();
         return FALSE;
     }
     *OutSettings = s;
@@ -463,12 +599,30 @@ MtpSetSettings(const APPLE_MTP_SETTINGS *InSettings)
     if (!MtpEnsureOpen())
         return FALSE;
     req.Version = APPLE_MTP_SETTINGS_VERSION;
+    if (gMtpIsHid) {
+        UCHAR buf[256];
+        if (gMtpHidFeatureLen < 1u + sizeof(req) || gMtpHidFeatureLen > sizeof(buf)) {
+            MtpClose();
+            return FALSE;
+        }
+        ZeroMemory(buf, gMtpHidFeatureLen);
+        buf[0] = M6IN_HID_RID_SETTINGS;
+        memcpy(buf + 1, &req, sizeof(req));
+        if (!HidD_SetFeature(gMtpHandle, buf, gMtpHidFeatureLen)) {
+            MtpClose();
+            return FALSE;
+        }
+        if (MtpGetSettings(&resp)) {
+            gSnap.MtpOk = TRUE;
+            gSnap.Mtp = resp;
+        }
+        return TRUE;
+    }
     ZeroMemory(&resp, sizeof(resp));
     if (!DeviceIoControl(
             gMtpHandle, IOCTL_APPLE_MTP_SET_SETTINGS,
             &req, sizeof(req), &resp, sizeof(resp), &ret, NULL)) {
-        CloseHandle(gMtpHandle);
-        gMtpHandle = INVALID_HANDLE_VALUE;
+        MtpClose();
         return FALSE;
     }
     if (ret >= sizeof(resp)) {
@@ -489,11 +643,25 @@ MtpTestHaptic(UINT32 Kind, UINT32 Intensity)
     req.Version = APPLE_MTP_SETTINGS_VERSION;
     req.Kind = Kind;
     req.Intensity = Intensity;
+    if (gMtpIsHid) {
+        UCHAR buf[256];
+        if (gMtpHidFeatureLen < 1u + sizeof(req) || gMtpHidFeatureLen > sizeof(buf)) {
+            MtpClose();
+            return FALSE;
+        }
+        ZeroMemory(buf, gMtpHidFeatureLen);
+        buf[0] = M6IN_HID_RID_TEST_HAPTIC;
+        memcpy(buf + 1, &req, sizeof(req));
+        if (!HidD_SetFeature(gMtpHandle, buf, gMtpHidFeatureLen)) {
+            MtpClose();
+            return FALSE;
+        }
+        return TRUE;
+    }
     if (!DeviceIoControl(
             gMtpHandle, IOCTL_APPLE_MTP_TEST_HAPTIC,
             &req, sizeof(req), NULL, 0, &ret, NULL)) {
-        CloseHandle(gMtpHandle);
-        gMtpHandle = INVALID_HANDLE_VALUE;
+        MtpClose();
         return FALSE;
     }
     return TRUE;
@@ -555,17 +723,17 @@ SyncMtpControls(void)
 static void
 PollTelemetry(void)
 {
-    static const char *const kPcoreKeys[] = { "TVDP", "Tp05", "Tp00" };
-    static const char *const kEcoreKeys[] = { "TVDE", "Te07", "Te04" };
-    static const char *const kGpuKeys[]   = { "TVDG", "Tg07", "Tg04" };
-    static const char *const kAgxKeys[]   = { "Ta0O", "Ta00" };
+    static const char *const kPcoreKeys[] = { "TVDP", "Tp0b", "Tp05", "Tp00" };
+    static const char *const kEcoreKeys[] = { "TVDE", "Te05", "Te07", "Te04" };
+    static const char *const kGpuKeys[]   = { "TVDG", "Tg07", "Tg04", "Tf34" };
+    static const char *const kAgxKeys[]   = { "Ta0O", "Ta00", "Tf04" };
     static const char *const kSkinLKeys[] = { "TVS0", "Ts0P" };
     static const char *const kSkinRKeys[] = { "TVS1", "Ts1P" };
     static const char *const kSsdKeys[]   = { "TH0x", "TH0A", "TH0T" };
     SYSTEM_POWER_STATUS sps;
     DWORD ret = 0;
     UINT32 kVal = 0, kMax = 255u;
-    UINT8 fnum = 0, fmode = 0, chwa = 0;
+    UINT8 fnum = 0, fmode = 0, f1mode = 0, chwa = 0;
 
     gSnap.KblOk = KblGet(&kVal, &kMax);
     if (gSnap.KblOk) {
@@ -581,10 +749,11 @@ PollTelemetry(void)
 
     gSnap.SmcOk = SmcReadFloat("TVD0", &gSnap.TDie);
     if (gSnap.SmcOk) {
-        (void)SmcReadFloatAny(kPcoreKeys, 3, &gSnap.TPcore);
-        (void)SmcReadFloatAny(kEcoreKeys, 3, &gSnap.TEcore);
-        (void)SmcReadFloatAny(kGpuKeys,   3, &gSnap.TGpu);
-        (void)SmcReadFloatAny(kAgxKeys,   2, &gSnap.TAgx);
+        (void)SmcReadFloatAny(kPcoreKeys, 4, &gSnap.TPcore);
+        (void)SmcReadFloatAny(kEcoreKeys, 4, &gSnap.TEcore);
+        if (!SmcReadFloatAny(kGpuKeys, 3, &gSnap.TGpu) || gSnap.TGpu < 1.0f)
+            (void)SmcReadFloat("Tf34", &gSnap.TGpu);
+        (void)SmcReadFloatAny(kAgxKeys,   3, &gSnap.TAgx);
         (void)SmcReadFloatAny(kSkinLKeys, 2, &gSnap.TSkinL);
         (void)SmcReadFloatAny(kSkinRKeys, 2, &gSnap.TSkinR);
         (void)SmcReadFloat("TB0T", &gSnap.TBatt);
@@ -594,12 +763,21 @@ PollTelemetry(void)
 
         if (SmcReadU8("FNum", &fnum) && fnum >= 1u) {
             gSnap.HasFan = TRUE;
+            gSnap.FanCount = (fnum > 2u) ? 2u : fnum;
             (void)SmcReadFloat("F0Ac", &gSnap.FanRpm);
             (void)SmcReadFloat("F0Tg", &gSnap.FanTarget);
             (void)SmcReadFloat("F0Mn", &gSnap.FanMin);
             (void)SmcReadFloat("F0Mx", &gSnap.FanMax);
             if (SmcReadU8("F0Md", &fmode))
                 gSnap.FanMode = fmode;
+            if (gSnap.FanCount >= 2u) {
+                (void)SmcReadFloat("F1Ac", &gSnap.Fan1Rpm);
+                (void)SmcReadFloat("F1Tg", &gSnap.Fan1Target);
+                (void)SmcReadFloat("F1Mn", &gSnap.Fan1Min);
+                (void)SmcReadFloat("F1Mx", &gSnap.Fan1Max);
+                if (SmcReadU8("F1Md", &f1mode))
+                    gSnap.Fan1Mode = f1mode;
+            }
         }
         if (SmcReadU8("CHWA", &chwa)) {
             gSnap.ChargeLimOk = TRUE;
@@ -652,8 +830,13 @@ PollTelemetry(void)
 
     if (gTrayAdded) {
         if (gSnap.SmcOk && gSnap.HasFan) {
-            swprintf(gNid.szTip, 128, L"Aurora Control M6 | Die %.1f\x00B0C | Fan %.0f RPM | %.1fW",
-                     gSnap.TDie, gSnap.FanRpm, gSnap.PowerSysW);
+            if (gSnap.FanCount >= 2u) {
+                swprintf(gNid.szTip, 128, L"Aurora Control | Die %.1f\x00B0C | Fans %.0f/%.0f RPM | %.1fW",
+                         gSnap.TDie, gSnap.FanRpm, gSnap.Fan1Rpm, gSnap.PowerSysW);
+            } else {
+                swprintf(gNid.szTip, 128, L"Aurora Control | Die %.1f\x00B0C | Fan %.0f RPM | %.1fW",
+                         gSnap.TDie, gSnap.FanRpm, gSnap.PowerSysW);
+            }
         } else if (gSnap.SmcOk) {
             swprintf(gNid.szTip, 128, L"Aurora Control | Die %.1f\x00B0C | %.1fW | KBL %u%%",
                      gSnap.TDie, gSnap.PowerSysW,
@@ -819,10 +1002,18 @@ PaintWindow(HWND hwnd, HDC hdc)
             RECT r2 = { pad + 16, 472, pad + 320, 500 };
             SelectObject(hdc, gFontBody);
             if (gSnap.HasFan) {
-                swprintf(buf, 160, L"Fan: %.0f RPM  (Target: %.0f RPM  |  Mode: %ls  |  Range %.0f-%.0f)",
-                         gSnap.FanRpm, gSnap.FanTarget,
-                         gSnap.FanMode ? L"Manual" : L"SMC Auto",
-                         gSnap.FanMin, gSnap.FanMax);
+                const wchar_t *modeStr = (gSnap.FanMode == 1u) ? L"Manual/Curve" : L"SMC Auto";
+                if (gSnap.FanCount >= 2u) {
+                    swprintf(buf, 160, L"Fans: %.0f / %.0f RPM  (Target: %.0f / %.0f  |  %ls)",
+                             gSnap.FanRpm, gSnap.Fan1Rpm,
+                             gSnap.FanTarget, gSnap.Fan1Target,
+                             modeStr);
+                } else {
+                    swprintf(buf, 160, L"Fan: %.0f RPM  (Target: %.0f RPM  |  Mode: %ls  |  Range %.0f-%.0f)",
+                             gSnap.FanRpm, gSnap.FanTarget,
+                             modeStr,
+                             gSnap.FanMin, gSnap.FanMax);
+                }
                 SetTextColor(hdc, CLR_TEXT);
             } else {
                 wcscpy(buf, L"Fan: Hardware fan not present (fanless system)");
@@ -1222,31 +1413,47 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 ApplyMtpUpdate(&next);
             }
             return 0;
-        case ID_BTN_FAN_AUTO:
-            (void)SmcSetFanAuto(0u);
+        case ID_BTN_FAN_AUTO: {
+            UINT32 n = gSnap.FanCount >= 1u ? gSnap.FanCount : 1u;
+            for (UINT32 fi = 0u; fi < n; fi++)
+                (void)SmcSetFanAuto(fi);
             PollTelemetry();
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
-        case ID_BTN_FAN_2500:
-            (void)SmcSetFanTarget(0u, 2500.0f);
+        }
+        case ID_BTN_FAN_2500: {
+            UINT32 n = gSnap.FanCount >= 1u ? gSnap.FanCount : 1u;
+            for (UINT32 fi = 0u; fi < n; fi++)
+                (void)SmcSetFanTarget(fi, 2500.0f);
             PollTelemetry();
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
-        case ID_BTN_FAN_4000:
-            (void)SmcSetFanTarget(0u, 4000.0f);
+        }
+        case ID_BTN_FAN_4000: {
+            UINT32 n = gSnap.FanCount >= 1u ? gSnap.FanCount : 1u;
+            for (UINT32 fi = 0u; fi < n; fi++)
+                (void)SmcSetFanTarget(fi, 4000.0f);
             PollTelemetry();
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
-        case ID_BTN_FAN_6000:
-            (void)SmcSetFanTarget(0u, 6000.0f);
+        }
+        case ID_BTN_FAN_6000: {
+            UINT32 n = gSnap.FanCount >= 1u ? gSnap.FanCount : 1u;
+            for (UINT32 fi = 0u; fi < n; fi++)
+                (void)SmcSetFanTarget(fi, 6000.0f);
             PollTelemetry();
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
-        case ID_BTN_FAN_MAX:
+        }
+        case ID_BTN_FAN_MAX: {
+            UINT32 n = gSnap.FanCount >= 1u ? gSnap.FanCount : 1u;
             (void)SmcSetFanTarget(0u, gSnap.FanMax > 2000.0f ? gSnap.FanMax : 8250.0f);
+            if (n >= 2u)
+                (void)SmcSetFanTarget(1u, gSnap.Fan1Max > 2000.0f ? gSnap.Fan1Max : 8250.0f);
             PollTelemetry();
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
+        }
         case ID_BTN_CHG_80:
             (void)SmcSetChargeLimit(80u);
             PollTelemetry();
@@ -1318,7 +1525,7 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (gKblHandle != INVALID_HANDLE_VALUE) CloseHandle(gKblHandle);
         if (gSmcHandle != INVALID_HANDLE_VALUE) CloseHandle(gSmcHandle);
         if (gCpuHandle != INVALID_HANDLE_VALUE) CloseHandle(gCpuHandle);
-        if (gMtpHandle != INVALID_HANDLE_VALUE) CloseHandle(gMtpHandle);
+        MtpClose();
         PostQuitMessage(0);
         return 0;
     }

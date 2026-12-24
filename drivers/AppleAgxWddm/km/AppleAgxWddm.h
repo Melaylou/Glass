@@ -1456,6 +1456,7 @@ typedef struct _AGXW_ADAPTER {
     SIZE_T AllocationLeafTransactionStorageSize;
     volatile LONG AllocationLeafTransactionInUse;
     volatile LONG AllocationShadowBoundPages;
+    volatile LONG AllocationNonPrimaryShadowBoundPages;
     volatile LONG AllocationShadowDirtyPages;
     volatile LONG64 AllocationShadowCopyInBytes;
     volatile LONG64 AllocationShadowCopyOutBytes;
@@ -4277,6 +4278,27 @@ typedef struct _AGXW_ADAPTER {
     PVOID DisplayFlipThread;
     /* Pure UMA reporting-only dedicated VRAM size (default 512 MiB, zero RAM). */
     SIZE_T UmaDedicatedVramSize;
+    PUCHAR T6000PmgrAfrPage;
+    PUCHAR T6000PmgrGfxPage;
+    volatile LONG G13DirectFbPresentSeq;
+    volatile LONG G13DirectFbConsumedSeq;
+    volatile LONG AllocationNonPrimaryShadowPagesByVm[AGXW_VM_CONTEXT_COUNT];
+    /* 0.1.879.0 (J815): AGXW_VAPROT_SINGLE_PAGE updates that are not a fill
+     * (writable, non-repeating, mixed or 64 KiB source PTEs) and passed the
+     * ordinary allocation-range check, so they were encoded as an ordinary
+     * map instead of dropped. First one's SP_* detail, entry count and VA. */
+    volatile LONG PagingSinglePageFallbacks;
+    LONG PagingSinglePageFallbackFirstDetail;
+    LONG PagingSinglePageFallbackFirstCount;
+    LONG PagingSinglePageFallbackReserved;
+    LONG64 PagingSinglePageFallbackFirstVa;
+    /* Non-primary CPU-authoritative (AGXW_VAPROT_USC) bound shadow list (DeviceLock). */
+    PAGXW_ALLOCATION CpuAuthShadowHead;
+    ULONG CpuAuthShadowAllocCount;
+    ULONG CpuAuthShadowPageCount;
+    /* Non-primary, non-scanout, CPU-visible live shadow page count (DeviceLock). */
+    ULONG NonPrimaryCpuVisibleShadowCount;
+    ULONG NonPrimaryCpuVisibleShadowPad;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
@@ -4691,76 +4713,82 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bea8 for 0.51.0.0 DisplaySnapshotTelemetry (8 B) appended at 0x5bea0;
  * -> 0x5beb8 for Wave 3 UatMutationGeneration (8 B) and G17PrimaryWriteCache (8 B) appended at 0x5bea8;
  * -> 0x5bec0 for Wave 4 DisplayFlipThread (8 B) appended at 0x5beb8;
- * -> 0x5bec8 for UmaDedicatedVramSize (8 B) appended at 0x5bec0. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bec8u,
+ * -> 0x5bec8 for UmaDedicatedVramSize (8 B) appended at 0x5bec0;
+ * -> 0x5bef8 (+0x30) for ntasi_asc_ops v8 post-office callbacks (d897b894:
+ *    +0x18 in Display.Rtkit and +0x18 in GPU Rtkit);
+ * -> 0x5bf10 (+0x18) for PagingSinglePageFallback* telemetry (5b0fdbdb);
+ * -> 0x5c028 (+0x118) for T6000/G13S unified-windows fields (PR #76);
+ * -> 0x5c038 (+0x10) for CpuAuthShadowHead/AllocCount/PageCount;
+ * -> 0x5c040 (+0x08) for NonPrimaryCpuVisibleShadowCount/Pad. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5c040u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5baf8u &&
                    (FIELD_OFFSET(AGXW_ADAPTER, RefusedFences) & 7u) == 0u,
                "AGXW_ADAPTER refused-fence slots offset and alignment");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b188u,
     "AGXW_ADAPTER compute executable failure offset");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
     "preemption admission rundown must be naturally 64-bit aligned");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) == 0x58fb0u,
+    FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) == 0x58fe0u,
     "AGXW_ADAPTER preemption admission offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
+    FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57368u,
     "AGXW_ADAPTER CreateAllocation failure offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TdrInPlaceRecoveryStage) == 0x5060u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TdrInPlaceRecoveryStage) == 0x5078u,
                "AGXW_ADAPTER TDR offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, Identity) == 0x53c0u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, Identity) == 0x53d8u,
                "AGXW_ADAPTER identity offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitDiagGeneration) == 0x47ec8u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitDiagGeneration) == 0x47ef8u,
                "AGXW_ADAPTER submit offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderGeneration) == 0x48404u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderGeneration) == 0x48434u,
                "AGXW_ADAPTER render offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitBarrierElisionAttemptCount) == 0x4969cu,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitBarrierElisionAttemptCount) == 0x496ccu,
     "AGXW_ADAPTER barrier offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderTdrGeneration) == 0x496e0u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderTdrGeneration) == 0x49710u,
                "AGXW_ADAPTER render TDR offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, CompletionPoisoned) == 0x559e8u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, CompletionPoisoned) == 0x55a18u,
                "AGXW_ADAPTER completion offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MailboxApplicationRingHighWater) == 0x58440u,
+    FIELD_OFFSET(AGXW_ADAPTER, MailboxApplicationRingHighWater) == 0x58470u,
     "AGXW_ADAPTER v119 mailbox tail offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MailboxWorkerRetryArmFailureCount) == 0x5845cu,
+    FIELD_OFFSET(AGXW_ADAPTER, MailboxWorkerRetryArmFailureCount) == 0x5848cu,
     "AGXW_ADAPTER v119 mailbox tail end");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetReuseSamples) == 0x58460u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetReuseSamples) == 0x58490u,
     "AGXW_ADAPTER v120 read-set tail offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetValidVmMask) == 0x58dd8u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetValidVmMask) == 0x58e08u,
     "AGXW_ADAPTER v120 read-set tail end");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, PreemptCompletionTailAttempts) == 0x58de0u,
+    FIELD_OFFSET(AGXW_ADAPTER, PreemptCompletionTailAttempts) == 0x58e10u,
     "AGXW_ADAPTER v121 preempt-tail offset");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, PreemptCompletionTailOrderFailures) ==
-        0x58df8u,
+        0x58e28u,
     "AGXW_ADAPTER v121 preempt-tail order-failure offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerDispatches) == 0x58e00u,
+    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerDispatches) == 0x58e30u,
     "AGXW_ADAPTER v121 scheduler-worker offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerOrderFailures) == 0x58e1cu,
+    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerOrderFailures) == 0x58e4cu,
     "AGXW_ADAPTER v121 scheduler-worker tail offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitPerfPhaseCalls) == 0x58e20u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitPerfPhaseCalls) == 0x58e50u,
     "AGXW_ADAPTER v122 submit phases offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, ReadRetentionReleaseTicks) == 0x58f08u,
+    FIELD_OFFSET(AGXW_ADAPTER, ReadRetentionReleaseTicks) == 0x58f38u,
     "AGXW_ADAPTER v122 attribution tail end");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MaterializeCoreCalls) == 0x58f10u,
+    FIELD_OFFSET(AGXW_ADAPTER, MaterializeCoreCalls) == 0x58f40u,
     "AGXW_ADAPTER v123 materializer offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MaterializeVmClearBytes) == 0x58f60u,
+    FIELD_OFFSET(AGXW_ADAPTER, MaterializeVmClearBytes) == 0x58f90u,
     "AGXW_ADAPTER v123 materializer tail end");
 
 #define AGXW_DEVICE_MAGIC 0x44565847u /* 'GXVD' */
@@ -5180,6 +5208,7 @@ NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last);
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter);
 PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter);
+PAGXW_ADAPTER AgxwG17SessionPlatformAdapter(void *PlatformContext);
 BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops);
 PUCHAR AgxwG17SessionAllocate(SIZE_T Size, BOOLEAN WriteCombined, uint64_t *Physical);
 VOID AgxwG17SessionTlbiAll(VOID);
@@ -5204,6 +5233,7 @@ struct agxw_g17_perf_snapshot;
 VOID AgxwG17SessionPmcCounters(PAGXW_ADAPTER Adapter, ULONG *Raised, LONG *Status);
 BOOLEAN AgxwG17SessionReadPerf(PAGXW_ADAPTER Adapter, struct agxw_g17_perf_snapshot *Out);
 BOOLEAN AgxwG17RenderVmBusyLocked(PAGXW_ADAPTER Adapter, uint32_t VmId);
+BOOLEAN AgxwG17RenderHasLongComputeLocked(PAGXW_ADAPTER Adapter);
 LONG AgxwG17RenderGpuTempDeciC(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderSmcFanRpm(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderSmcMaxFanRpm(PAGXW_ADAPTER Adapter);
@@ -5706,6 +5736,8 @@ NTSTATUS AgxwLookupAllocationShadowPhysicalCachedLocked(
 /* Batched source->shadow sync for a run of consecutive pages. One mapping per
  * run instead of one per page, which is what keeps MmUnmapReservedMapping's
  * multi-CPU TLB shootdown off the per-submit path. */
+BOOLEAN AgxwAllocationOwnsCanonicalBacking(
+    _In_opt_ const AGXW_ALLOCATION *Allocation);
 NTSTATUS AgxwSyncAllocationShadowRunForGpuLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T FirstPage, SIZE_T PageCount);
@@ -5728,6 +5760,19 @@ NTSTATUS AgxwSyncNonPrimaryShadowRangeForGpuLocked(
     _In_ uint32_t VmId,
     _In_ uint64_t GpuVa,
     _In_ uint64_t Length);
+NTSTATUS AgxwSyncLinkedCdmStreamForGpuLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint32_t VmId,
+    _In_ uint64_t BaseVa,
+    _In_ uint64_t EndVa,
+    _Out_opt_ PULONG LinksSyncedOut);
+VOID AgxwCaptureFaultShadowMetaLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t PhysicalPage,
+    _In_ uint32_t PageOffset,
+    _Out_writes_bytes_(1024) uint8_t *OutBuf);
+NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
+    _Inout_ PAGXW_ADAPTER Adapter);
 /* Diagnostic-only comparison of the exact VidMm source bytes and the native
  * fallback backing bytes for one live fragmented leaf. DeviceLock is held. */
 NTSTATUS AgxwCaptureAllocationShadowSourceForDiagnosticsLocked(
@@ -5757,6 +5802,7 @@ typedef struct _AGXW_DIRECT_FLUSH_RUN {
     BOOLEAN CensusPublished;
     BOOLEAN HostWritesReleased;
     PVOID WcCertificateDevice;
+    PVOID ReadRangeCertDevice;
     BOOLEAN WcCertificatePublished;
     BOOLEAN WcCertificatePublishFailed;
     UCHAR Accounting;
@@ -6691,6 +6737,29 @@ NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
     _In_ uint64_t PhysicalAddress);
+NTSTATUS AgxwRetainPrimaryWriteAllocationByPhysicalLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t PhysicalAddress,
+    _Outptr_ PAGXW_ALLOCATION *AllocationOut);
+VOID AgxwReleasePrimaryWriteAllocationLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ PAGXW_ALLOCATION Allocation,
+    _In_ BOOLEAN Succeeded);
+NTSTATUS AgxwRetainPrimaryReadAllocationByPhysicalLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t PhysicalAddress,
+    _Outptr_ PAGXW_ALLOCATION *AllocationOut);
+VOID AgxwReleasePrimaryReadAllocationLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ PAGXW_ALLOCATION Allocation);
+NTSTATUS AgxwQueueSubmitBackingRetainPrimaryWritePhysicalLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
+    _In_ uint64_t PhysicalAddress);
+NTSTATUS AgxwQueueSubmitBackingRetainPrimaryReadPhysicalLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
+    _In_ uint64_t PhysicalAddress);
 NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalCachedLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
@@ -7140,6 +7209,13 @@ NTSTATUS AgxwUserUatReadRangeCertificateReplayRangeLocked(
     _In_ const struct agxw_submit_read_range *Range,
     _Inout_ PAGXW_DIRECT_FLUSH_RUN FlushRun,
     _Out_ uint64_t *PageCount);
+NTSTATUS AgxwUserUatReadRangeCertificateReplayPrefixLocked(
+    _Inout_ PAGXW_DEVICE Device,
+    uint64_t GpuVa,
+    uint64_t MaxLength,
+    _Inout_ PAGXW_DIRECT_FLUSH_RUN FlushRun,
+    _Out_ uint64_t *CoveredLength,
+    _Out_ uint64_t *PageCount);
 NTSTATUS AgxwUserUatReadRangeCertificateProveDirectRangeLocked(
     _Inout_ PAGXW_DEVICE Device,
     _In_ const struct agxw_submit_read_range *Range,
@@ -7271,6 +7347,11 @@ NTSTATUS AgxwQueryAdapterInfo(_In_ PAGXW_ADAPTER Adapter,
 
 /* Diagnostic profile selection precedes all hardware lifecycle actions. */
 NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER Adapter);
+/* Replace the default G14 profile with the one the measured SGX identity
+ * names (G13 -> T6000, G14X -> G14). Diagnostic J813/J516C selections are
+ * left alone. Called after AgxwMeasureGpuParams and before firmware boot. */
+NTSTATUS AgxwAdoptMeasuredGpuProfile(PAGXW_ADAPTER Adapter,
+                                     uint32_t GpuGeneration);
 const struct agxw_hardware_profile *AgxwHardwareProfile(PAGXW_ADAPTER Adapter);
 VOID AgxwProfileMmuCaps(PAGXW_ADAPTER Adapter, DXGK_GPUMMUCAPS *Caps);
 NTSTATUS AgxwProfileLevelDesc(PAGXW_ADAPTER Adapter, UINT Level,

@@ -49,6 +49,25 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     UINT32 DiagPreprocessServed;
 
     /*
+     * Reset-line release at start (Parameters\ReleaseResetPinsAtStart, a
+     * pin mask) and the connect-path counters behind the plain DWORD
+     * diagnostics in the driver key (AppleSmcGpioPinDiag*).
+     */
+    UINT32 ReleaseAtStartMask;
+    NTSTATUS ReleaseAtStartStatus;
+    UINT32 ConnectCalls;
+    UINT32 DisconnectCalls;
+    NTSTATUS LastConnectRefusal;
+    /* APPLE_SMCGPIO_DIAG_SET_MTP_RESET: the lines it drives (from the SMCG
+     * _DSD "ntasp,smc-gpio-pin-afe-reset", read at prepare; 0 = none), the
+     * status of that read, pin drives and the last level (0 asserted,
+     * 1 released; 0xFFFFFFFF until first use). */
+    UINT32 MtpResetMask;
+    NTSTATUS MtpResetMaskStatus;
+    UINT32 MtpResetDrives;
+    UINT32 MtpResetLastLevel;
+
+    /*
      * The record itself, plus the copy last written, so the IOCTL path only
      * rewrites the registry when something material actually changed.  See
      * AppleSmcGpioTelemetry.h for the layout and for why session_boot_status
@@ -58,8 +77,9 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     struct apple_smc_gpio_start_telemetry_v1 PublishedTelemetry;
 
     /*
-     * 0.7.0.0: Ftst system-mode fan unlock tracking and autonomous kernel
-     * thermal/fan watchdog with overheat shutdown protection.
+     * 0.7.0.0 / 0.7.7.0: Ftst system-mode fan unlock tracking and autonomous
+     * kernel thermal/fan watchdog with smoothed piecewise curve and overheat
+     * shutdown protection.
      */
     BOOLEAN FtstProbed;
     BOOLEAN FtstSupported;
@@ -67,13 +87,18 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     UINT32 FanUserManualMask;
     UINT32 FanKernelManualMask;
     UINT32 FanCount;
+    UINT32 FanMinRpm[4];
+    UINT32 FanMaxRpm[4];
     UINT32 FanLastTargetRpm[4];
     UINT32 FanLastActualRpm[4];
+    struct ntasi_smc_fan_curve_state FanCurve;
+    UINT32 FanCurvePermille;
     LONG ThermalHotspotDeciC;
+    LONG ThermalSmoothedDeciC;
     LONG ThermalPressure;
     UINT32 ThermalCriticalStreak;
     UINT32 ThermalOverheatTrips;
-    ULONGLONG ThermalCoolSince100ns;
+    ULONGLONG LastThermalPoll100ns;
     BOOLEAN ThermalCurveActive;
     BOOLEAN ThermalThreadStarted;
     KEVENT ThermalStopEvent;

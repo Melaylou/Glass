@@ -30,6 +30,20 @@
 #define NTASI_AIC2_T6020_LINE_RANGE_COUNT 3u
 
 /*
+ * T6001 (j316c, M1 Max) MSI bank (AicHal/FAILURE-MODES-T6001-MSI.md).
+ * ADT /arm-io/apcie on the j316c: msi-vector-offset 0x62d, #msi-vectors 32,
+ * msi-address 0xfffff000 -> AIC2 lines [1581, 1613), data = line - 1581.
+ * nr_irq 1806 from the j316c CSRT, checked against MAXNUMIRQ at every boot.
+ */
+#define NTASI_AIC2_T6001_MSI_FIRST UINT32_C(1581)
+#define NTASI_AIC2_T6001_MSI_LAST  UINT32_C(1613)
+#define NTASI_AIC2_T6001_MSI_COUNT                                      \
+    (NTASI_AIC2_T6001_MSI_LAST - NTASI_AIC2_T6001_MSI_FIRST)
+#define NTASI_AIC2_T6001_MSI_ADDRESS UINT64_C(0xfffff000)
+#define NTASI_AIC2_T6001_MSI_DATA    UINT32_C(0)
+#define NTASI_AIC2_T6001_NR_IRQ      UINT32_C(1806)
+
+/*
  * Windows' architectural GIC arbiter accepts fixed GSIVs 32..1019, while
  * T6020's native AIC2 exposes device lines above that range.  Mu publishes
  * these low, platform-reserved numbers and the HAL translates them through
@@ -163,6 +177,13 @@ static inline int ntasi_aic2_is_t6020_m2_pro_msi_profile(
 {
     return generation == 2 && chip_id == UINT32_C(0x6020) &&
            nr_irq == NTASI_AIC2_T6020_NR_IRQ;
+}
+
+static inline int ntasi_aic2_is_t6001_m1_max_msi_profile(
+    uint32_t generation, uint32_t chip_id, uint32_t nr_irq)
+{
+    return generation == 2 && chip_id == UINT32_C(0x6001) &&
+           nr_irq == NTASI_AIC2_T6001_NR_IRQ;
 }
 
 static inline int ntasi_aic2_t6020_msi_contains(uint32_t line)
@@ -345,6 +366,64 @@ static inline int ntasi_aic2_t6020_graft_line_partition(
     ranges[0].min_line = carrier_standard_max;
     ranges[0].gsi_base = carrier_standard_max;
     for (i = 0; i < NTASI_AIC2_T6020_LINE_RANGE_COUNT; ++i)
+        ranges[i].controller_id = mature_controller_id;
+    return 0;
+}
+
+/*
+ * Any MSI bank [first, last) inside [4, nr_irq): StandardPin [4, first),
+ * MSI/V2m [first, last) at gsi_base first, StandardPin [last, nr_irq).
+ * Used by the HAL for every profile except T6020, whose own builder above is
+ * kept byte-for-byte. Returns 0, or -1 without writing on bad input.
+ */
+static inline int ntasi_aic2_build_msi_line_partition(
+    uint32_t registration_controller_id, uint32_t first, uint32_t last,
+    uint32_t nr_irq, uint64_t msi_address, uint32_t msi_data,
+    struct ntasi_aic2_hal_line_range *ranges, size_t capacity)
+{
+    if (ranges == NULL || capacity < NTASI_AIC2_T6020_LINE_RANGE_COUNT ||
+        first <= UINT32_C(4) || last <= first || last >= nr_irq ||
+        msi_address == 0)
+        return -1;
+
+    ranges[0] = (struct ntasi_aic2_hal_line_range){
+        registration_controller_id, UINT32_C(4), first,
+        NTASI_AIC2_HAL_LINE_STANDARD_PIN, NTASI_AIC2_HAL_LINE_SUBTYPE_NONE,
+        registration_controller_id, UINT32_C(4), UINT64_C(0), UINT32_C(0),
+        UINT32_C(0),
+    };
+    ranges[1] = (struct ntasi_aic2_hal_line_range){
+        registration_controller_id, first, last, NTASI_AIC2_HAL_LINE_MSI,
+        NTASI_AIC2_HAL_LINE_SUBTYPE_V2M, registration_controller_id, first,
+        msi_address, msi_data, UINT32_C(0),
+    };
+    ranges[2] = (struct ntasi_aic2_hal_line_range){
+        registration_controller_id, last, nr_irq,
+        NTASI_AIC2_HAL_LINE_STANDARD_PIN, NTASI_AIC2_HAL_LINE_SUBTYPE_NONE,
+        registration_controller_id, last, UINT64_C(0), UINT32_C(0),
+        UINT32_C(0),
+    };
+    return 0;
+}
+
+/*
+ * The carrier graft for a partition from the builder above: the first
+ * StandardPin record starts at the carrier's standard maximum, and all three
+ * records move to the mature controller. Nothing is written on bad input.
+ */
+static inline int ntasi_aic2_graft_msi_line_partition(
+    struct ntasi_aic2_hal_line_range *ranges, size_t count,
+    uint32_t carrier_standard_max, uint32_t mature_controller_id)
+{
+    size_t i;
+
+    if (ranges == NULL || count != NTASI_AIC2_T6020_LINE_RANGE_COUNT ||
+        carrier_standard_max < ranges[0].min_line ||
+        carrier_standard_max >= ranges[0].max_line)
+        return -1;
+    ranges[0].min_line = carrier_standard_max;
+    ranges[0].gsi_base = carrier_standard_max;
+    for (i = 0; i < count; ++i)
         ranges[i].controller_id = mature_controller_id;
     return 0;
 }

@@ -9,6 +9,7 @@
  */
 
 #include "HalExtAppleInterruptController.h"
+#include "../AppleAic/aic1_platform.h"
 #include "../AppleAic/aic3_platform.h"
 #include "../AppleAic/aic_target.h"
 
@@ -20,6 +21,22 @@
 #define NTASI_NT_26100_VECTORS_RVA UINT32_C(0x00604800)
 #define NTASI_NT_26100_REGISTER_CONTROLLER_RVA UINT32_C(0x00468ae0)
 #define NTASI_NT_26100_REGISTER_LINE_RVA UINT32_C(0x00468ed0)
+#define NTASI_NT_26100_GIC3_LOCAL_HOOK_RVA UINT32_C(0x0047c654)
+#define NTASI_NT_26100_GIC3_INITIALIZE_LOCAL_RVA UINT32_C(0x0047bc60)
+#define NTASI_NT_26100_GIC3_LINE_HOOK_RVA UINT32_C(0x0047c6a8)
+#define NTASI_NT_26100_GIC3_SET_LINE_STATE_RVA UINT32_C(0x0047cc00)
+#define NTASI_NT_26100_PSCI_START_HOOK_RVA UINT32_C(0x00a5a2bc)
+#define NTASI_NT_26100_PSCI_START_PROCESSOR_RVA UINT32_C(0x0044f528)
+#define NTASI_NT_26100_INTERRUPT_REGISTRATION_ALLOWED_RVA UINT32_C(0x00c03b80)
+#define NTASI_NT_26100_INTERRUPT_CONTROLLER_RVA UINT32_C(0x00c0fed0)
+#define NTASI_NT_26100_INTERRUPT_IPI_LINES_RVA UINT32_C(0x00c0ff60)
+#define NTASI_NT_26100_MM_GET_PHYSICAL_ADDRESS_RVA UINT32_C(0x00387b40)
+#define NTASI_NT_26100_SWEEP_ICACHE_RANGE_RVA UINT32_C(0x0025b4d0)
+#define NTASI_NT_26100_GIC3_LOCAL_ADRP UINT32_C(0xf0ffffe9)
+#define NTASI_NT_26100_GIC3_LOCAL_ADD UINT32_C(0x9131812a)
+#define NTASI_NT_26100_GIC3_LINE_ADRP UINT32_C(0x90000009)
+#define NTASI_NT_26100_GIC3_LINE_ADD UINT32_C(0x91300129)
+#define NTASI_NT_26100_PSCI_START_BL UINT32_C(0x97e7d49b)
 
 /* Exact ISO-derived Windows 11 ARM64 26200.8037 identity. */
 #define NTASI_NT_26200_TIMESTAMP UINT32_C(0x84268839)
@@ -95,6 +112,7 @@
 #define NTASI_NT_26200_CARRIER_IPI_MIN UINT32_C(0)
 #define NTASI_NT_26200_CARRIER_STANDARD_MIN UINT32_C(32)
 #define NTASI_NT_26200_QEMU_STANDARD_MAX UINT32_C(288)
+#define NTASI_NT_26200_T8103_STANDARD_MAX NTASI_AIC1_T8103_CARRIER_MAX
 #define NTASI_NT_26200_HARDWARE_STANDARD_MAX UINT32_C(1024)
 
 #ifndef NTASI_ENABLE_BREAKPOINT_TRACING
@@ -425,22 +443,22 @@ static const NTASI_KERNEL_IDENTITY gKernelIdentities[] = {
         NTASI_NT_26100_VECTORS_RVA,
         NTASI_NT_26100_REGISTER_CONTROLLER_RVA,
         NTASI_NT_26100_REGISTER_LINE_RVA,
-        NTASI_NT_26200_GIC3_LOCAL_HOOK_RVA,
-        NTASI_NT_26200_GIC3_INITIALIZE_LOCAL_RVA,
-        NTASI_NT_26200_GIC3_LINE_HOOK_RVA,
-        NTASI_NT_26200_GIC3_SET_LINE_STATE_RVA,
-        NTASI_NT_26200_PSCI_START_HOOK_RVA,
-        NTASI_NT_26200_PSCI_START_PROCESSOR_RVA,
-        NTASI_NT_26200_INTERRUPT_REGISTRATION_ALLOWED_RVA,
-        NTASI_NT_26200_INTERRUPT_CONTROLLER_RVA,
-        NTASI_NT_26200_INTERRUPT_IPI_LINES_RVA,
-        NTASI_NT_26200_MM_GET_PHYSICAL_ADDRESS_RVA,
-        NTASI_NT_26200_SWEEP_ICACHE_RANGE_RVA,
-        NTASI_NT_26200_GIC3_LOCAL_ADRP,
-        NTASI_NT_26200_GIC3_LOCAL_ADD,
-        NTASI_NT_26200_GIC3_LINE_ADRP,
-        NTASI_NT_26200_GIC3_LINE_ADD,
-        NTASI_NT_26200_PSCI_START_BL,
+        NTASI_NT_26100_GIC3_LOCAL_HOOK_RVA,
+        NTASI_NT_26100_GIC3_INITIALIZE_LOCAL_RVA,
+        NTASI_NT_26100_GIC3_LINE_HOOK_RVA,
+        NTASI_NT_26100_GIC3_SET_LINE_STATE_RVA,
+        NTASI_NT_26100_PSCI_START_HOOK_RVA,
+        NTASI_NT_26100_PSCI_START_PROCESSOR_RVA,
+        NTASI_NT_26100_INTERRUPT_REGISTRATION_ALLOWED_RVA,
+        NTASI_NT_26100_INTERRUPT_CONTROLLER_RVA,
+        NTASI_NT_26100_INTERRUPT_IPI_LINES_RVA,
+        NTASI_NT_26100_MM_GET_PHYSICAL_ADDRESS_RVA,
+        NTASI_NT_26100_SWEEP_ICACHE_RANGE_RVA,
+        NTASI_NT_26100_GIC3_LOCAL_ADRP,
+        NTASI_NT_26100_GIC3_LOCAL_ADD,
+        NTASI_NT_26100_GIC3_LINE_ADRP,
+        NTASI_NT_26100_GIC3_LINE_ADD,
+        NTASI_NT_26100_PSCI_START_BL,
     },
     {
         NTASI_NT_26200_TIMESTAMP,
@@ -3124,7 +3142,7 @@ NtasiTryForwardOwnedHardwareLine(PNTASI_AIC_CONTEXT Context,
     ULONG Candidates;
 
     if (Context == NULL || CurrentCpu >= NTASI_AIC_MAX_CPUS ||
-        RawEvent == 0 || Context->Layout.has_explicit_target) {
+        RawEvent == 0) {
         return FALSE;
     }
     Candidates = ServiceMask & ~(UINT32_C(1) << CurrentCpu);
@@ -3169,8 +3187,7 @@ NtasiTryDeferOwnedHardwareLine(PNTASI_AIC_CONTEXT Context,
     ULONG Candidates;
 
     if (Context == NULL || CurrentCpu >= NTASI_AIC_MAX_CPUS ||
-        RawEvent == 0 || Context->Layout.has_explicit_target ||
-        !NtasiHardwareLineIsEnabled(Context, FlatIrq)) {
+        RawEvent == 0 || !NtasiHardwareLineIsEnabled(Context, FlatIrq)) {
         return FALSE;
     }
     Candidates = NtasiLineAllowedMask(Context, FlatIrq);
@@ -3315,10 +3332,14 @@ AppleAicInitializeLocalUnit(PVOID InternalData, ULONG ProcessorNumber,
             }
         }
     }
-    /* Tell m1n1 this CPU can service the native controller.  On T8142 this is
-     * also the only reliable release edge for the startup interrupt carrier. */
-    (VOID)NtasiTimerReflectCall(
-        NTASI_TIMER_REFLECT_CALL_CONTROLLER_READY);
+    /* Tell m1n1 this CPU can service the native controller only once
+     * InitializeIoUnit has installed our callbacks; calling earlier (during
+     * AppleAicDelayedGicInitializeLocalUnit while Windows still reads
+     * ICC_IAR1_EL1) would retire the startup carrier prematurely. */
+    if (Context->Initialized) {
+        (VOID)NtasiTimerReflectCall(
+            NTASI_TIMER_REFLECT_CALL_CONTROLLER_READY);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -3717,14 +3738,41 @@ static VOID NtasiPublishAliasSnapshot(PNTASI_AIC_CONTEXT Context)
     gNtasiAliasSnapshotCount = Count;
 }
 
+/* The registration check accepts one doorbell address and data base. */
+_Static_assert(NTASI_AIC2_T6001_MSI_ADDRESS == NTASI_AIC2_T6020_MSI_ADDRESS &&
+                   NTASI_AIC3_T6031_MSI_ADDRESS == NTASI_AIC2_T6020_MSI_ADDRESS,
+               "MSI profiles must share the doorbell address");
+_Static_assert(NTASI_AIC2_T6001_MSI_DATA == NTASI_AIC2_T6020_MSI_DATA &&
+                   NTASI_AIC3_T6031_MSI_DATA == NTASI_AIC2_T6020_MSI_DATA,
+               "MSI profiles must share the data base");
+
 static BOOLEAN NtasiQueryMsiBankProfile(
     PNTASI_AIC_CONTEXT Context,
     uint32_t *MsiFirstOut,
     uint32_t *MsiLastOut,
-    uint32_t *NrIrqOut)
+    uint32_t *NrIrqOut,
+    uint32_t *CarrierMaxOut)
 {
     if (Context == NULL) {
         return FALSE;
+    }
+    if (ntasi_aic1_is_t8103_msi_profile(
+            (uint32_t)Context->Firmware.generation,
+            Context->Firmware.chip_id,
+            Context->Layout.nr_irq) != 0) {
+        if (MsiFirstOut != NULL) {
+            *MsiFirstOut = NTASI_AIC1_T8103_MSI_FIRST;
+        }
+        if (MsiLastOut != NULL) {
+            *MsiLastOut = NTASI_AIC1_T8103_MSI_LAST;
+        }
+        if (NrIrqOut != NULL) {
+            *NrIrqOut = NTASI_AIC1_T8103_NR_IRQ;
+        }
+        if (CarrierMaxOut != NULL) {
+            *CarrierMaxOut = NTASI_AIC1_T8103_CARRIER_MAX;
+        }
+        return TRUE;
     }
     if (ntasi_aic2_is_t6020_m2_pro_msi_profile(
             (uint32_t)Context->Firmware.generation,
@@ -3738,6 +3786,9 @@ static BOOLEAN NtasiQueryMsiBankProfile(
         }
         if (NrIrqOut != NULL) {
             *NrIrqOut = NTASI_AIC2_T6020_NR_IRQ;
+        }
+        if (CarrierMaxOut != NULL) {
+            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
         }
         return TRUE;
     }
@@ -3753,6 +3804,28 @@ static BOOLEAN NtasiQueryMsiBankProfile(
         }
         if (NrIrqOut != NULL) {
             *NrIrqOut = NTASI_AIC3_T6031_NR_IRQ;
+        }
+        if (CarrierMaxOut != NULL) {
+            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
+        }
+        return TRUE;
+    }
+    /* j316c M1 Max: AicHal/FAILURE-MODES-T6001-MSI.md. */
+    if (ntasi_aic2_is_t6001_m1_max_msi_profile(
+            (uint32_t)Context->Firmware.generation,
+            Context->Firmware.chip_id,
+            Context->Layout.nr_irq) != 0) {
+        if (MsiFirstOut != NULL) {
+            *MsiFirstOut = NTASI_AIC2_T6001_MSI_FIRST;
+        }
+        if (MsiLastOut != NULL) {
+            *MsiLastOut = NTASI_AIC2_T6001_MSI_LAST;
+        }
+        if (NrIrqOut != NULL) {
+            *NrIrqOut = NTASI_AIC2_T6001_NR_IRQ;
+        }
+        if (CarrierMaxOut != NULL) {
+            *CarrierMaxOut = NTASI_AIC2_T6020_CARRIER_MAX;
         }
         return TRUE;
     }
@@ -3770,7 +3843,7 @@ static int NtasiBuildInitialMsiLinePartition(
     uint32_t NrIrq = 0;
 
     if (Ranges == NULL || Capacity < NTASI_AIC2_T6020_LINE_RANGE_COUNT ||
-        !NtasiQueryMsiBankProfile(Context, &MsiFirst, &MsiLast, &NrIrq)) {
+        !NtasiQueryMsiBankProfile(Context, &MsiFirst, &MsiLast, &NrIrq, NULL)) {
         return -1;
     }
     if (MsiFirst == NTASI_AIC2_T6020_MSI_FIRST &&
@@ -3780,43 +3853,14 @@ static int NtasiBuildInitialMsiLinePartition(
             RegistrationControllerId, Ranges, Capacity);
     }
 
-    Ranges[0] = (struct ntasi_aic2_hal_line_range){
-        RegistrationControllerId,
-        UINT32_C(4),
-        MsiFirst,
-        NTASI_AIC2_HAL_LINE_STANDARD_PIN,
-        NTASI_AIC2_HAL_LINE_SUBTYPE_NONE,
-        RegistrationControllerId,
-        UINT32_C(4),
-        UINT64_C(0),
-        UINT32_C(0),
-        UINT32_C(0),
-    };
-    Ranges[1] = (struct ntasi_aic2_hal_line_range){
-        RegistrationControllerId,
-        MsiFirst,
-        MsiLast,
-        NTASI_AIC2_HAL_LINE_MSI,
-        NTASI_AIC2_HAL_LINE_SUBTYPE_V2M,
-        RegistrationControllerId,
-        MsiFirst,
-        NTASI_AIC3_T6031_MSI_ADDRESS,
-        NTASI_AIC3_T6031_MSI_DATA,
-        UINT32_C(0),
-    };
-    Ranges[2] = (struct ntasi_aic2_hal_line_range){
-        RegistrationControllerId,
-        MsiLast,
-        NrIrq,
-        NTASI_AIC2_HAL_LINE_STANDARD_PIN,
-        NTASI_AIC2_HAL_LINE_SUBTYPE_NONE,
-        RegistrationControllerId,
-        MsiLast,
-        UINT64_C(0),
-        UINT32_C(0),
-        UINT32_C(0),
-    };
-    return 0;
+    /*
+     * Every other profile (T6031, T6001) shares one MSI doorbell address and
+     * data base; the registration check below accepts only that address.
+     */
+    return ntasi_aic2_build_msi_line_partition(
+        RegistrationControllerId, MsiFirst, MsiLast, NrIrq,
+        NTASI_AIC2_T6020_MSI_ADDRESS, NTASI_AIC2_T6020_MSI_DATA, Ranges,
+        Capacity);
 }
 
 static int NtasiGraftMsiLinePartition(
@@ -3829,11 +3873,13 @@ static int NtasiGraftMsiLinePartition(
     uint32_t MsiFirst = 0;
     uint32_t MsiLast = 0;
     uint32_t NrIrq = 0;
+    uint32_t ExpectedCarrierMax = 0;
     size_t Index;
 
     if (Ranges == NULL || Count != NTASI_AIC2_T6020_LINE_RANGE_COUNT ||
-        CarrierStandardMax != NTASI_AIC2_T6020_CARRIER_MAX ||
-        !NtasiQueryMsiBankProfile(Context, &MsiFirst, &MsiLast, &NrIrq)) {
+        !NtasiQueryMsiBankProfile(
+            Context, &MsiFirst, &MsiLast, &NrIrq, &ExpectedCarrierMax) ||
+        CarrierStandardMax != ExpectedCarrierMax) {
         return -1;
     }
     if (MsiFirst == NTASI_AIC2_T6020_MSI_FIRST &&
@@ -3843,16 +3889,8 @@ static int NtasiGraftMsiLinePartition(
             Ranges, Count, CarrierStandardMax, MatureControllerId);
     }
 
-    if (CarrierStandardMax < Ranges[0].min_line ||
-        CarrierStandardMax >= Ranges[0].max_line) {
-        return -1;
-    }
-    Ranges[0].min_line = CarrierStandardMax;
-    Ranges[0].gsi_base = CarrierStandardMax;
-    for (Index = 0; Index < Count; ++Index) {
-        Ranges[Index].controller_id = MatureControllerId;
-    }
-    return 0;
+    return ntasi_aic2_graft_msi_line_partition(
+        Ranges, Count, CarrierStandardMax, MatureControllerId);
 }
 
 static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
@@ -3867,14 +3905,19 @@ static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
     }
 
     gNtasiMsiProfileExpectedNrIrq =
-        Context->Firmware.chip_id == UINT32_C(0x6031)
-            ? NTASI_AIC3_T6031_NR_IRQ
-            : NTASI_AIC2_T6020_NR_IRQ;
+        Context->Firmware.chip_id == UINT32_C(0x8103)
+            ? NTASI_AIC1_T8103_NR_IRQ
+            : (Context->Firmware.chip_id == UINT32_C(0x6031)
+                   ? NTASI_AIC3_T6031_NR_IRQ
+                   : (Context->Firmware.chip_id == UINT32_C(0x6001)
+                          ? NTASI_AIC2_T6001_NR_IRQ
+                          : NTASI_AIC2_T6020_NR_IRQ));
     gNtasiMsiProfileGeneration = (ULONG)Context->Firmware.generation;
     gNtasiMsiProfileChipId = (ULONG)Context->Firmware.chip_id;
     gNtasiMsiProfileNrIrq = (ULONG)Context->Layout.nr_irq;
 
-    HasBank = NtasiQueryMsiBankProfile(Context, &MsiFirst, &MsiLast, &NrIrq);
+    HasBank = NtasiQueryMsiBankProfile(
+        Context, &MsiFirst, &MsiLast, &NrIrq, NULL);
     if (HasBank) {
         /* Arms the MSI-path counters; never cleared once the profile matches. */
         gNtasiMsiBankFirst = MsiFirst;
@@ -3882,8 +3925,11 @@ static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
         gNtasiMsiBankActive = 1;
     }
     if (!HasBank &&
-        (((ULONG)Context->Firmware.generation == 2 &&
-          Context->Firmware.chip_id == UINT32_C(0x6020)) ||
+        (((ULONG)Context->Firmware.generation == 1 &&
+          Context->Firmware.chip_id == UINT32_C(0x8103)) ||
+         ((ULONG)Context->Firmware.generation == 2 &&
+          (Context->Firmware.chip_id == UINT32_C(0x6020) ||
+           Context->Firmware.chip_id == UINT32_C(0x6001))) ||
          ((ULONG)Context->Firmware.generation == 3 &&
           Context->Firmware.chip_id == UINT32_C(0x6031)))) {
         gNtasiMsiProfileMismatchCount += 1;
@@ -3901,7 +3947,7 @@ static NTSTATUS NtasiRegisterHardwareLineRange(
     uint32_t MsiFirst = NTASI_AIC2_T6020_MSI_FIRST;
     uint32_t MsiLast = NTASI_AIC2_T6020_MSI_LAST;
 
-    (VOID)NtasiQueryMsiBankProfile(Context, &MsiFirst, &MsiLast, NULL);
+    (VOID)NtasiQueryMsiBankProfile(Context, &MsiFirst, &MsiLast, NULL, NULL);
 
     if (Context == NULL || Range == NULL ||
         Range->requires_generate_message != 0 ||
@@ -4045,13 +4091,111 @@ static NTASI_SET_LINE_STATE NtasiRegisteredSetLineState(PVOID Record)
                                      NTASI_REGISTERED_SET_LINE_STATE_OFFSET);
 }
 
+static NTSTATUS
+NtasiResolveExplicitTargetCpu(PNTASI_AIC_CONTEXT Context,
+                              INTERRUPT_LINE_STATE *State,
+                              BOOLEAN AllowFallback,
+                              PULONG TargetCpuOut)
+{
+    uint32_t Allowed = 0;
+    uint32_t TargetCpu = NTASI_AIC_NO_TARGET_CPU;
+    ULONG CurrentCpu;
+    ULONG Present;
+    int TargetResult;
+
+    if (Context == NULL || State == NULL || TargetCpuOut == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    CurrentCpu = NtasiCurrentProcessor(Context);
+    Present = (ULONG)Context->ProcessorPresent;
+    if (Present == 0 && CurrentCpu < Context->Firmware.main_cpu_count &&
+        CurrentCpu < 32) {
+        Present = UINT32_C(1) << CurrentCpu;
+    }
+    TargetResult = ntasi_aic_target_resolve_mask(
+        (uint32_t)State->ProcessorTarget.Target,
+        State->ProcessorTarget.u.LogicalCluster.ClusterId,
+        State->ProcessorTarget.u.LogicalCluster.ClusterMask,
+        Context->Mpidrs, Present, CurrentCpu,
+        Context->ProcessorCount != 0 ? Context->ProcessorCount
+                                     : Context->Firmware.main_cpu_count,
+        &Allowed);
+    if (TargetResult == NTASI_AIC_TARGET_OK && Allowed != 0) {
+        ULONG BitIndex = 0;
+
+        if (CurrentCpu < 32 && (Allowed & (UINT32_C(1) << CurrentCpu)) != 0) {
+            TargetCpu = CurrentCpu;
+        } else if (_BitScanForward(&BitIndex, Allowed)) {
+            TargetCpu = BitIndex;
+        }
+    } else if (TargetResult == NTASI_AIC_TARGET_ERR_UNSUPPORTED &&
+               !AllowFallback) {
+        return STATUS_NOT_SUPPORTED;
+    } else {
+        TargetResult = ntasi_aic_target_resolve_single(
+            (uint32_t)State->ProcessorTarget.Target,
+            State->ProcessorTarget.u.LogicalCluster.ClusterId,
+            State->ProcessorTarget.u.LogicalCluster.ClusterMask,
+            Present, CurrentCpu,
+            Context->ProcessorCount != 0 ? Context->ProcessorCount
+                                         : Context->Firmware.main_cpu_count,
+            &TargetCpu);
+        if (TargetResult == NTASI_AIC_TARGET_ERR_UNSUPPORTED &&
+            !AllowFallback) {
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (TargetResult != NTASI_AIC_TARGET_OK) {
+            TargetCpu = NTASI_AIC_NO_TARGET_CPU;
+        }
+    }
+    if ((TargetCpu >= Context->Firmware.main_cpu_count || TargetCpu >= 32) &&
+        AllowFallback) {
+        ULONG BitIndex = 0;
+
+        if (CurrentCpu < Context->Firmware.main_cpu_count && CurrentCpu < 32) {
+            TargetCpu = CurrentCpu;
+        } else if (_BitScanForward(&BitIndex, Present) &&
+                   BitIndex < Context->Firmware.main_cpu_count) {
+            TargetCpu = BitIndex;
+        } else {
+            TargetCpu = 0;
+        }
+    }
+    if (TargetCpu >= Context->Firmware.main_cpu_count || TargetCpu >= 32) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    *TargetCpuOut = TargetCpu;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+NtasiWriteExplicitTargetCpu(PNTASI_AIC_CONTEXT Context,
+                            ULONG FlatIrq,
+                            ULONG TargetCpu)
+{
+    uint64_t Address;
+    volatile ULONG *TargetRegister;
+
+    if (Context == NULL || TargetCpu >= Context->Firmware.main_cpu_count ||
+        TargetCpu >= 32 ||
+        ntasi_aic_native_target_address(&Context->Layout, FlatIrq,
+                                        &Address) != NTASI_AIC_NATIVE_OK) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    TargetRegister = NtasiMmio32(Context, Address);
+    if (TargetRegister == NULL) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    WRITE_REGISTER_ULONG(TargetRegister, UINT32_C(1) << TargetCpu);
+    return STATUS_SUCCESS;
+}
+
 static VOID
 NtasiCaptureCarrierLineState(PNTASI_AIC_CONTEXT Context,
                              INTERRUPT_LINE *Line,
                              INTERRUPT_LINE_STATE *State)
 {
     ULONG FlatIrq;
-    ULONG BitIndex;
     ULONG TargetCpu = NTASI_AIC_NO_TARGET_CPU;
     ULONG Priority;
     BOOLEAN Enabled;
@@ -4079,28 +4223,8 @@ NtasiCaptureCarrierLineState(PNTASI_AIC_CONTEXT Context,
 
     Enabled = (State->Flags & NTASI_LINE_STATE_ENABLED) != 0;
     if (Enabled && Context->Layout.has_explicit_target) {
-        switch (State->ProcessorTarget.Target) {
-        case InterruptTargetPhysical:
-            TargetCpu = State->ProcessorTarget.u.PhysicalTarget;
-            break;
-        case InterruptTargetSelfOnly:
-        case InterruptTargetInvalid:
-            TargetCpu = NtasiCurrentProcessor(Context);
-            break;
-        case InterruptTargetLogicalFlat:
-            if (_BitScanForward(
-                    &BitIndex,
-                    State->ProcessorTarget.u.LogicalFlatTarget)) {
-                TargetCpu = BitIndex;
-            }
-            break;
-        default:
-            /* AIC1 has a real target register, so an unspecified target is
-             * invalid rather than an excuse to invent CPU 0. */
-            TargetCpu = NTASI_AIC_NO_TARGET_CPU;
-            break;
-        }
-        if (TargetCpu >= Context->Firmware.main_cpu_count || TargetCpu >= 32) {
+        if (!NT_SUCCESS(NtasiResolveExplicitTargetCpu(
+                Context, State, TRUE, &TargetCpu))) {
             TargetCpu = NTASI_AIC_NO_TARGET_CPU;
         }
     }
@@ -4142,6 +4266,9 @@ NtasiCaptureCarrierLineState(PNTASI_AIC_CONTEXT Context,
      */
     if (Context->Initialized && Context->CarrierRemoved &&
         FlatIrq != NtasiGtdtVirtualTimerLine(Context)) {
+        if (Enabled && Context->Layout.has_explicit_target) {
+            (VOID)NtasiWriteExplicitTargetCpu(Context, FlatIrq, TargetCpu);
+        }
         (VOID)NtasiProgramLineAdmission(Context, FlatIrq, TRUE, FALSE);
     }
     NTASI_QEMU_TRACE(UINT32_C(0xec000000) |
@@ -4378,13 +4505,40 @@ NtasiGraftHighStandardLines(PNTASI_AIC_CONTEXT Context,
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
-    HighMin = NtasiRegisteredU32(
-        CarrierStandard, NTASI_REGISTERED_LINE_MAX_OFFSET);
-    if ((HighMin != NTASI_NT_26200_QEMU_STANDARD_MAX &&
-         HighMin != NTASI_NT_26200_HARDWARE_STANDARD_MAX) ||
-        HighMin >= Context->Layout.nr_irq ||
-        (HasMsi && HighMin != NTASI_AIC2_T6020_CARRIER_MAX)) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    {
+        uint32_t ExpectedCarrierMax = NTASI_AIC2_T6020_CARRIER_MAX;
+
+        if (HasMsi) {
+            (VOID)NtasiQueryMsiBankProfile(
+                Context, NULL, NULL, NULL, &ExpectedCarrierMax);
+        }
+        HighMin = NtasiRegisteredU32(
+            CarrierStandard, NTASI_REGISTERED_LINE_MAX_OFFSET);
+        if ((HighMin != NTASI_NT_26200_QEMU_STANDARD_MAX &&
+             HighMin != NTASI_NT_26200_T8103_STANDARD_MAX &&
+             HighMin != NTASI_NT_26200_HARDWARE_STANDARD_MAX) ||
+            (HasMsi &&
+             (HighMin >= Context->Layout.nr_irq ||
+              HighMin != ExpectedCarrierMax))) {
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+    }
+    if (!HasMsi && HighMin >= Context->Layout.nr_irq) {
+        /*
+         * AIC1 (e.g. T8103, nr_irq == 896) fits entirely inside Unit 0's
+         * mature carrier standard range [32, 1024). Unlink the overlapping
+         * registration standard record from Ours without grafting an empty
+         * tail onto Carrier, leaving Ours with only its two local-line
+         * records for NtasiFinishDeferredGicHandoff.
+         */
+        PLIST_ENTRY Hardware = AicHardware[0];
+
+        Hardware->Blink->Flink = Hardware->Flink;
+        Hardware->Flink->Blink = Hardware->Blink;
+        Hardware->Flink = Hardware;
+        Hardware->Blink = Hardware;
+        KeMemoryBarrier();
+        return STATUS_SUCCESS;
     }
     RtlCopyMemory(Mature, Initial,
                   (SIZE_T)HardwareCount * sizeof(Mature[0]));
@@ -4705,8 +4859,9 @@ static BOOLEAN NtasiCarrierHandoffReady(PNTASI_AIC_CONTEXT Context)
     }
     Max = NtasiRegisteredU32(Standard, NTASI_REGISTERED_LINE_MAX_OFFSET);
     if ((Max != NTASI_NT_26200_QEMU_STANDARD_MAX &&
+         Max != NTASI_NT_26200_T8103_STANDARD_MAX &&
          Max != NTASI_NT_26200_HARDWARE_STANDARD_MAX) ||
-        Max >= Context->Layout.nr_irq) {
+        (NtasiHasT6020MsiBank(Context) && Max >= Context->Layout.nr_irq)) {
         return FALSE;
     }
     return TRUE;
@@ -4820,14 +4975,24 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
         NTASI_MARK(NTASI_STEP_FIN_CARRIER_LINE);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
-    HighMin = NtasiRegisteredU32(
-        CarrierStandardLines, NTASI_REGISTERED_LINE_MAX_OFFSET);
-    if ((HighMin != NTASI_NT_26200_QEMU_STANDARD_MAX &&
-         HighMin != NTASI_NT_26200_HARDWARE_STANDARD_MAX) ||
-        HighMin >= Context->Layout.nr_irq ||
-        (HasMsi && HighMin != NTASI_AIC2_T6020_CARRIER_MAX)) {
-        NTASI_MARK(NTASI_STEP_FIN_CARRIER_LINE);
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    {
+        uint32_t ExpectedCarrierMax = NTASI_AIC2_T6020_CARRIER_MAX;
+
+        if (HasMsi) {
+            (VOID)NtasiQueryMsiBankProfile(
+                Context, NULL, NULL, NULL, &ExpectedCarrierMax);
+        }
+        HighMin = NtasiRegisteredU32(
+            CarrierStandardLines, NTASI_REGISTERED_LINE_MAX_OFFSET);
+        if ((HighMin != NTASI_NT_26200_QEMU_STANDARD_MAX &&
+             HighMin != NTASI_NT_26200_T8103_STANDARD_MAX &&
+             HighMin != NTASI_NT_26200_HARDWARE_STANDARD_MAX) ||
+            (HasMsi &&
+             (HighMin >= Context->Layout.nr_irq ||
+              HighMin != ExpectedCarrierMax))) {
+            NTASI_MARK(NTASI_STEP_FIN_CARRIER_LINE);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
     }
     CarrierStateFirst = NtasiRegisteredPointer(
         CarrierStandardLines, NTASI_REGISTERED_LINE_STATE_FIRST_OFFSET);
@@ -4852,6 +5017,9 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
         HardwareCount = NTASI_AIC2_T6020_LINE_RANGE_COUNT;
+    } else if (HighMin >= Context->Layout.nr_irq) {
+        /* AIC1: all hardware pins fit within Unit 0's [32, HighMin) range. */
+        HardwareCount = 0;
     } else {
         RtlZeroMemory(&ExpectedHardware[0], sizeof(ExpectedHardware[0]));
         ExpectedHardware[0].controller_id = NTASI_AIC_UNIT_ID;
@@ -5364,23 +5532,22 @@ NtasiReplayCarrierLineStates(PNTASI_AIC_CONTEXT Context)
         }
         TargetCpu = Context->TargetCpu[FlatIrq];
         if (Context->Layout.has_explicit_target) {
-            uint64_t Address;
-            volatile ULONG *TargetRegister;
+            NTSTATUS TargetStatus;
 
             if (TargetCpu >= Context->Firmware.main_cpu_count ||
                 TargetCpu >= 32) {
-                return STATUS_DEVICE_CONFIGURATION_ERROR;
+                ULONG CurrentCpu = NtasiCurrentProcessor(Context);
+                TargetCpu = (CurrentCpu < Context->Firmware.main_cpu_count &&
+                             CurrentCpu < 32)
+                                ? CurrentCpu
+                                : 0;
+                Context->TargetCpu[FlatIrq] = (UCHAR)TargetCpu;
             }
-            if (ntasi_aic_native_target_address(&Context->Layout, FlatIrq,
-                                                &Address) !=
-                NTASI_AIC_NATIVE_OK) {
-                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            TargetStatus = NtasiWriteExplicitTargetCpu(
+                Context, FlatIrq, TargetCpu);
+            if (!NT_SUCCESS(TargetStatus)) {
+                return TargetStatus;
             }
-            TargetRegister = NtasiMmio32(Context, Address);
-            if (TargetRegister == NULL) {
-                return STATUS_DEVICE_CONFIGURATION_ERROR;
-            }
-            WRITE_REGISTER_ULONG(TargetRegister, UINT32_C(1) << TargetCpu);
         }
         Status = NtasiProgramLineAdmission(Context, FlatIrq, TRUE, FALSE);
         if (!NT_SUCCESS(Status)) {
@@ -6169,6 +6336,15 @@ static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG Token)
             Token == NTASI_AIC_FIQ_GUEST_VIRT ||
             Token == NTASI_AIC_FIQ_CPU_PMU_P ||
             NtasiLineIsProcessorLocal(Token)) {
+            if (Context->Firmware.generation == NTASI_AIC_GENERATION_1) {
+                if (Token == NTASI_AIC_FIQ_GUEST_VIRT ||
+                    Token == NTASI_AIC_LINE_TIMER_VIRT) {
+                    (VOID)NtasiTimerReflectCall(18);
+                } else if (Token == NTASI_AIC_FIQ_GUEST_PHYS ||
+                           Token == NTASI_AIC_LINE_TIMER_PHYS) {
+                    (VOID)NtasiTimerReflectCall(17);
+                }
+            }
             NTASI_AIC_DIAG_INC(gNtasiAicTimerEoiCount);
             return;
         }
@@ -6223,6 +6399,18 @@ static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG Token)
     if (((RawEvent >> 16) & UINT32_C(0xff)) !=
             NTASI_AIC_EVENT_TYPE_HW) {
         NtasiRemoveActiveEvent(Context, Cpu, Depth, MatchIndex);
+        if (Context->Firmware.generation == NTASI_AIC_GENERATION_1) {
+            /*
+             * T8103 (ARMv8.4) lacks FEAT_ECV, so EL1 CNTV_* timer writes do
+             * not trap to EL2 to trigger hv_timer_reflect_guest_rearm().
+             * Rearm the reflected timer source explicitly on timer EOI.
+             */
+            if (RawEvent == NTASI_AIC_FIQ_GUEST_VIRT) {
+                (VOID)NtasiTimerReflectCall(18);
+            } else if (RawEvent == NTASI_AIC_FIQ_GUEST_PHYS) {
+                (VOID)NtasiTimerReflectCall(17);
+            }
+        }
         NTASI_AIC_DIAG_INC(gNtasiAicTimerEoiCount);
         NtasiOnRunningPriorityDrop(Context, Cpu, OldRunningPriority);
         return;
@@ -6352,31 +6540,17 @@ AppleAicSetLineState(PVOID InternalData, INTERRUPT_LINE *Line,
 
     TargetCpu = NTASI_AIC_NO_TARGET_CPU;
     if (Enabled && Context->Layout.has_explicit_target) {
-        uint64_t Address;
-        int TargetResult;
-        volatile ULONG *TargetRegister;
+        NTSTATUS TargetStatus;
 
-        TargetResult = ntasi_aic_target_resolve_single(
-            (uint32_t)State->ProcessorTarget.Target,
-            State->ProcessorTarget.u.LogicalCluster.ClusterId,
-            State->ProcessorTarget.u.LogicalCluster.ClusterMask,
-            (uint32_t)Context->ProcessorPresent,
-            NtasiCurrentProcessor(Context), Context->ProcessorCount,
-            &TargetCpu);
-        if (TargetResult == NTASI_AIC_TARGET_ERR_UNSUPPORTED) {
-            return STATUS_NOT_SUPPORTED;
+        TargetStatus = NtasiResolveExplicitTargetCpu(
+            Context, State, TRUE, &TargetCpu);
+        if (!NT_SUCCESS(TargetStatus)) {
+            return TargetStatus;
         }
-        if (TargetResult != NTASI_AIC_TARGET_OK ||
-            TargetCpu >= Context->Firmware.main_cpu_count || TargetCpu >= 32 ||
-            ntasi_aic_native_target_address(&Context->Layout, FlatIrq,
-                                            &Address) != NTASI_AIC_NATIVE_OK) {
-            return STATUS_INVALID_PARAMETER;
+        TargetStatus = NtasiWriteExplicitTargetCpu(Context, FlatIrq, TargetCpu);
+        if (!NT_SUCCESS(TargetStatus)) {
+            return TargetStatus;
         }
-        TargetRegister = NtasiMmio32(Context, Address);
-        if (TargetRegister == NULL) {
-            return STATUS_DEVICE_CONFIGURATION_ERROR;
-        }
-        WRITE_REGISTER_ULONG(TargetRegister, UINT32_C(1) << TargetCpu);
     }
     Priority = State->Priority > 15 ? 15 : State->Priority;
     {
@@ -7190,7 +7364,7 @@ NtasiRegisterAic(ULONG Handle,
         uint32_t MsiFirst = 0;
         uint32_t MsiLast = 0;
 
-        (VOID)NtasiQueryMsiBankProfile(&gAic, &MsiFirst, &MsiLast, NULL);
+        (VOID)NtasiQueryMsiBankProfile(&gAic, &MsiFirst, &MsiLast, NULL, NULL);
         for (AliasIndex = 0; AliasIndex < gAic.Layout.aliases.count;
              ++AliasIndex) {
             const struct ntasi_aic_native_alias *Alias =
