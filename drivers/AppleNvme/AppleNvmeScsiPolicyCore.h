@@ -32,6 +32,13 @@ struct ntasi_apple_nvme_scsi_policy {
     struct ntasi_apple_nvme_lba_range write_ranges[NTASI_APPLE_NVME_MAX_LBA_RANGES];
     uint32_t read_range_count;
     struct ntasi_apple_nvme_lba_range read_ranges[NTASI_APPLE_NVME_MAX_LBA_RANGES];
+    /* Optional compile-time write fence: when armed, every write outside
+     * [window_first_lba, window_first_lba + window_block_count) and every
+     * non-WRITE media-changing opcode is refused. */
+    bool write_window;
+    uint64_t window_first_lba;
+    uint64_t window_block_count;
+    uint32_t window_block_size;
 };
 
 int ntasi_apple_nvme_scsi_policy_init(
@@ -42,6 +49,22 @@ int ntasi_apple_nvme_scsi_policy_init(
 enum ntasi_apple_nvme_scsi_action ntasi_apple_nvme_scsi_policy_action(
     const struct ntasi_apple_nvme_scsi_policy *policy,
     uint8_t opcode);
+
+/* Arm the compile-time write fence. Refuses (ERR_ARGUMENT) an empty window,
+ * zero block size, wrapping window, or a policy that is already read-only. */
+int ntasi_apple_nvme_scsi_policy_set_write_window(
+    struct ntasi_apple_nvme_scsi_policy *policy,
+    uint64_t first_lba,
+    uint64_t block_count,
+    uint32_t block_size);
+
+/* True when a write of `blocks` blocks at `lba` on media whose block size is
+ * `media_block_size` is permitted. Always true when no fence is armed. */
+bool ntasi_apple_nvme_scsi_policy_write_allowed(
+    const struct ntasi_apple_nvme_scsi_policy *policy,
+    uint32_t media_block_size,
+    uint64_t lba,
+    uint32_t blocks);
 
 bool ntasi_apple_nvme_scsi_policy_io_allowed(
     const struct ntasi_apple_nvme_scsi_policy *policy,

@@ -203,6 +203,113 @@ test_range_fence(void)
           "read-only wins over write ranges, reads stay open");
 }
 
+/* Example window (the numbers of one real J316c Windows partition). A real build
+ * takes its own Mac's window from tools/readgate/layouts/. */
+#define WT_FIRST 111921664ull
+#define WT_COUNT 8905728ull
+
+static void
+test_write_fence(void)
+{
+    struct ntasi_apple_nvme_scsi_policy policy;
+    struct ntasi_apple_nvme_scsi_policy ro;
+
+    check(ntasi_apple_nvme_scsi_policy_init(&policy, "profile=modern;sart=3",
+                                            false) == NTASI_APPLE_NVME_POLICY_OK,
+          "fence: init");
+    check(ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096, 0, 1),
+          "fence: unarmed policy allows writes (standard build unchanged)");
+    check(ntasi_apple_nvme_scsi_policy_set_write_window(&policy, WT_FIRST,
+                                                        WT_COUNT, 4096) ==
+              NTASI_APPLE_NVME_POLICY_OK && policy.write_window,
+          "fence: arms");
+
+    /* inside */
+    check(ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096, WT_FIRST, 1),
+          "fence: first block allowed");
+    check(ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096,
+                                                     WT_FIRST + WT_COUNT - 1, 1),
+          "fence: last block allowed");
+    check(ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096, WT_FIRST,
+                                                     (uint32_t)WT_COUNT),
+          "fence: whole window in one write allowed");
+    /* outside, one block off on each side */
+    check(!ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096,
+                                                      WT_FIRST - 1, 1),
+          "fence: block before the window refused");
+    check(!ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096,
+                                                      WT_FIRST - 1, 2),
+          "fence: write straddling the start refused");
+    check(!ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096,
+                                                      WT_FIRST + WT_COUNT, 1),
+          "fence: block after the window refused");
+    check(!ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096,
+                                                      WT_FIRST + WT_COUNT - 1, 2),
+          "fence: write straddling the end refused");
+    check(!ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096, WT_FIRST,
+                                                      (uint32_t)WT_COUNT + 1),
+          "fence: one block too long refused");
+    /* the partitions that matter most */
+    check(!ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096, 0, 1),
+          "fence: protective MBR / LBA 0 refused");
+    check(!ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096, 1, 1),
+          "fence: primary GPT header refused");
+    check(!ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096, 128006, 8),
+          "fence: macOS container (disk0s2) refused");
+    check(!ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096, 109602310, 1),
+          "fence: ESP refused");
+    check(!ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096, 109724672, 1),
+          "fence: neighbouring partition refused");
+    check(!ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096, 120827419, 1),
+          "fence: RecoveryOS refused");
+    check(!ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096, 122138132, 1),
+          "fence: backup GPT header refused");
+    /* wrap and degenerate */
+    check(!ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096,
+                                                      UINT64_MAX, 2),
+          "fence: lba+blocks wrap refused");
+    check(!ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096,
+                                                      WT_FIRST + 1, UINT32_MAX),
+          "fence: huge block count refused");
+    check(ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096,
+                                                     WT_FIRST + WT_COUNT, 0),
+          "fence: zero-block write at the end touches nothing, allowed");
+    check(!ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 4096,
+                                                      WT_FIRST + WT_COUNT + 1, 0),
+          "fence: zero-block write past the end refused");
+    /* block size */
+    check(!ntasi_apple_nvme_scsi_policy_write_allowed(&policy, 512, WT_FIRST, 1),
+          "fence: other media block size refuses everything");
+    /* other media-changing opcodes */
+    check(ntasi_apple_nvme_scsi_policy_action(&policy, 0x42) ==
+              NTASI_APPLE_NVME_SCSI_REJECT_WRITE, "fence: UNMAP refused");
+    check(ntasi_apple_nvme_scsi_policy_action(&policy, 0x93) ==
+              NTASI_APPLE_NVME_SCSI_REJECT_WRITE, "fence: WRITE SAME16 refused");
+    check(ntasi_apple_nvme_scsi_policy_action(&policy, 0x04) ==
+              NTASI_APPLE_NVME_SCSI_REJECT_WRITE, "fence: FORMAT UNIT refused");
+    check(ntasi_apple_nvme_scsi_policy_action(&policy, 0x2e) ==
+              NTASI_APPLE_NVME_SCSI_REJECT_WRITE, "fence: WRITE AND VERIFY refused");
+    check(ntasi_apple_nvme_scsi_policy_action(&policy, 0x2a) ==
+              NTASI_APPLE_NVME_SCSI_PASSTHROUGH,
+          "fence: WRITE10 passes to the range check");
+    check(ntasi_apple_nvme_scsi_policy_action(&policy, 0x28) ==
+              NTASI_APPLE_NVME_SCSI_PASSTHROUGH, "fence: READ10 unaffected");
+    /* arming errors */
+    check(ntasi_apple_nvme_scsi_policy_set_write_window(&policy, 5, 0, 4096) ==
+              NTASI_APPLE_NVME_POLICY_ERR_ARGUMENT, "fence: empty window refused");
+    check(ntasi_apple_nvme_scsi_policy_set_write_window(&policy, UINT64_MAX, 2,
+                                                        4096) ==
+              NTASI_APPLE_NVME_POLICY_ERR_ARGUMENT, "fence: wrapping window refused");
+    check(ntasi_apple_nvme_scsi_policy_set_write_window(&policy, 5, 5, 0) ==
+              NTASI_APPLE_NVME_POLICY_ERR_ARGUMENT, "fence: zero block size refused");
+    check(ntasi_apple_nvme_scsi_policy_init(&ro, "readonly=1", true) ==
+              NTASI_APPLE_NVME_POLICY_OK &&
+              ntasi_apple_nvme_scsi_policy_set_write_window(&ro, 5, 5, 4096) ==
+              NTASI_APPLE_NVME_POLICY_ERR_ARGUMENT &&
+              !ntasi_apple_nvme_scsi_policy_write_allowed(&ro, 4096, 5, 1),
+          "fence: read-only policy cannot be widened by a window");
+}
+
 int
 main(void)
 {
@@ -210,8 +317,9 @@ main(void)
     test_actions();
     test_range_parse();
     test_range_fence();
+    test_write_fence();
     if (failures != 0)
         return 1;
-    puts("apple-nvme-scsi-policy: fail-closed read-only contract passed");
+    puts("apple-nvme-scsi-policy: fail-closed read-only + write-fence contract passed");
     return 0;
 }

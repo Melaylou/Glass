@@ -13,6 +13,7 @@ readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
 out=${OUT_DIR:-$project_dir/build/apple-nvme}
 readonly_validation=${NTASI_APPLE_NVME_READONLY_VALIDATION:-0}
 internal_boot=${NTASI_APPLE_NVME_INTERNAL_BOOT:-0}
+write_window_layout=${NTASI_APPLE_NVME_WRITE_WINDOW_LAYOUT:-}
 shim=$out/wdk-clang-include
 wdk_include=$wdk/Include/10.0.26100.0
 sdk_include=$sdk/Include/10.0.26100.0
@@ -30,6 +31,29 @@ done
 }
 if (( readonly_validation && internal_boot )); then
     print -u2 'read-only validation and internal-boot are mutually exclusive'
+    exit 2
+fi
+fence_desc=''
+if (( ! readonly_validation )); then
+    if [[ -z $write_window_layout ]]; then
+        print -u2 'N1: NTASI_APPLE_NVME_WRITE_WINDOW_LAYOUT is required for writable AppleNvme builds (refusing unfenced build)'
+        exit 2
+    fi
+    layout_json=$project_dir/tools/readgate/layouts/$write_window_layout.json
+    [[ -f $layout_json ]] || { print -u2 "no layout $layout_json"; exit 2; }
+    fence_desc=$(python3 -I - "$layout_json" <<'PY'
+import json, sys
+lay = json.load(open(sys.argv[1]))
+sec = lay["sector"]
+p = lay["partitions"][lay["windows_expect_index"]]
+assert p["base"] % sec == 0 and p["size"] % sec == 0, "not sector aligned"
+assert p["type"].upper() == "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", "window is not a basic-data partition"
+print(p["base"] // sec, p["size"] // sec, sec, p["note"])
+PY
+) || { print -u2 'could not derive the write window'; exit 2; }
+    read -r fence_first fence_count fence_bs fence_note <<< "$fence_desc"
+elif [[ -n $write_window_layout ]]; then
+    print -u2 'a write window and read-only validation are mutually exclusive'
     exit 2
 fi
 # The same three packages tools/internal/driver/build-apple-nvme-macos.sh
@@ -69,6 +93,12 @@ flags=(
     /DAPPLE_NVME_ENABLE_DIAGNOSTICS=0
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
 )
+if [[ -n $fence_desc ]]; then
+    flags+=(/DNTASI_APPLE_NVME_WRITE_WINDOW_FIRST_LBA=${fence_first}ull
+            /DNTASI_APPLE_NVME_WRITE_WINDOW_BLOCK_COUNT=${fence_count}ull
+            /DNTASI_APPLE_NVME_WRITE_WINDOW_BLOCK_SIZE=${fence_bs}ull)
+    build_mode=$build_mode+write-window
+fi
 sources=(
     "$driver/AppleNvmeCore.c"
     "$driver/AppleNvmePrpCore.c"
@@ -117,7 +147,28 @@ fi
         print 'internal_boot=1'
         print 'sart3_start_type=0'
     fi
+    if [[ -n $fence_desc ]]; then
+        print "write_window_layout=$write_window_layout"
+        print "write_window_partition=$fence_note"
+        print "write_window_first_lba=$fence_first"
+        print "write_window_block_count=$fence_count"
+        print "write_window_block_size=$fence_bs"
+    fi
 } > "$out/BUILD-MODE.txt"
+python3 -I - "$out/AppleNvme.sys" "${fence_first:-}" "${fence_count:-}" "${fence_bs:-}" <<'PY' || exit 3
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+magic = b"AURFENCE"
+n = data.count(magic)
+if sys.argv[2] == "":
+    if n:
+        sys.exit("AppleNvme.sys carries a write fence but none was requested")
+    sys.exit(0)
+want = magic + struct.pack("<QQQ", *(int(v) for v in sys.argv[2:5]))
+if n != 1 or data.count(want) != 1:
+    sys.exit(f"write fence not found intact in AppleNvme.sys (magic x{n})")
+print("write fence verified in AppleNvme.sys:", *sys.argv[2:5])
+PY
 headers=$("$readobj" --file-headers --coff-imports "$out/AppleNvme.sys")
 [[ $headers == *IMAGE_FILE_MACHINE_ARM64* &&
    $headers == *"Name: storport.sys"* ]] || {

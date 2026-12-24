@@ -11,6 +11,18 @@
 #define NTASI_SCSIOP_WRITE16              0x8au
 #define NTASI_SCSIOP_SYNCHRONIZE_CACHE16  0x91u
 #define NTASI_SCSIOP_WRITE12              0xaau
+/* Other SCSI commands that can change media. With the write fence armed they
+ * are refused by name so nothing can slip past the LBA window. */
+#define NTASI_SCSIOP_FORMAT_UNIT          0x04u
+#define NTASI_SCSIOP_WRITE_VERIFY10       0x2eu
+#define NTASI_SCSIOP_WRITE_LONG10         0x3fu
+#define NTASI_SCSIOP_WRITE_SAME10         0x41u
+#define NTASI_SCSIOP_UNMAP                0x42u
+#define NTASI_SCSIOP_COMPARE_AND_WRITE    0x89u
+#define NTASI_SCSIOP_WRITE_VERIFY16       0x8eu
+#define NTASI_SCSIOP_WRITE_SAME16         0x93u
+#define NTASI_SCSIOP_WRITE_LONG16         0x9fu
+#define NTASI_SCSIOP_WRITE_VERIFY12       0xaeu
 
 static bool
 token_equal(const char *token, size_t token_length, const char *expected)
@@ -186,8 +198,27 @@ ntasi_apple_nvme_scsi_policy_action(
     const struct ntasi_apple_nvme_scsi_policy *policy,
     uint8_t opcode)
 {
-    if (policy == NULL || !policy->read_only)
+    if (policy == NULL)
         return NTASI_APPLE_NVME_SCSI_PASSTHROUGH;
+    if (!policy->read_only) {
+        if (!policy->write_window)
+            return NTASI_APPLE_NVME_SCSI_PASSTHROUGH;
+        switch (opcode) {
+        case NTASI_SCSIOP_FORMAT_UNIT:
+        case NTASI_SCSIOP_WRITE_VERIFY10:
+        case NTASI_SCSIOP_WRITE_LONG10:
+        case NTASI_SCSIOP_WRITE_SAME10:
+        case NTASI_SCSIOP_UNMAP:
+        case NTASI_SCSIOP_COMPARE_AND_WRITE:
+        case NTASI_SCSIOP_WRITE_VERIFY16:
+        case NTASI_SCSIOP_WRITE_SAME16:
+        case NTASI_SCSIOP_WRITE_LONG16:
+        case NTASI_SCSIOP_WRITE_VERIFY12:
+            return NTASI_APPLE_NVME_SCSI_REJECT_WRITE;
+        default:
+            return NTASI_APPLE_NVME_SCSI_PASSTHROUGH;
+        }
+    }
 
     switch (opcode) {
     case NTASI_SCSIOP_WRITE6:
@@ -201,6 +232,48 @@ ntasi_apple_nvme_scsi_policy_action(
     default:
         return NTASI_APPLE_NVME_SCSI_PASSTHROUGH;
     }
+}
+
+int
+ntasi_apple_nvme_scsi_policy_set_write_window(
+    struct ntasi_apple_nvme_scsi_policy *policy,
+    uint64_t first_lba,
+    uint64_t block_count,
+    uint32_t block_size)
+{
+    if (policy == NULL || policy->read_only || block_count == 0 ||
+        block_size == 0 || first_lba > UINT64_MAX - block_count)
+        return NTASI_APPLE_NVME_POLICY_ERR_ARGUMENT;
+    policy->window_first_lba = first_lba;
+    policy->window_block_count = block_count;
+    policy->window_block_size = block_size;
+    policy->write_window = true;
+    return NTASI_APPLE_NVME_POLICY_OK;
+}
+
+bool
+ntasi_apple_nvme_scsi_policy_write_allowed(
+    const struct ntasi_apple_nvme_scsi_policy *policy,
+    uint32_t media_block_size,
+    uint64_t lba,
+    uint32_t blocks)
+{
+    uint64_t offset;
+
+    if (policy == NULL)
+        return false;
+    if (policy->read_only)
+        return false;
+    if (!policy->write_window)
+        return true;
+    if (media_block_size != policy->window_block_size)
+        return false;
+    if (lba < policy->window_first_lba)
+        return false;
+    offset = lba - policy->window_first_lba;
+    if (offset > policy->window_block_count)
+        return false;
+    return (uint64_t)blocks <= policy->window_block_count - offset;
 }
 
 uint8_t

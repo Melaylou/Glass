@@ -10,7 +10,8 @@ Provider = %ProviderName%
 ; kernel debugger. The .sys bytes change, so the version must move -- dism
 ; keeps the old image when the DriverVer matches, and this project has already
 ; shipped two different AppleDart.sys files under one version.
-DriverVer = 12/14/2026,0.25.0.0
+; 0.25.0.1: T600x no longer touches +0x24008, which aborts under the 27.2 firmware.
+DriverVer = 12/24/2026,0.25.0.1
 CatalogFile = AppleNvme.cat
 PnpLockdown = 1
 

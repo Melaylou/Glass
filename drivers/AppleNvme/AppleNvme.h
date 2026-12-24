@@ -161,6 +161,9 @@ typedef struct _APPLE_NVME_ADAPTER {
     struct ntasi_ans_controller Controller;
     struct ntasi_ans_block_device BlockDevice;
     struct ntasi_apple_nvme_scsi_policy ScsiPolicy;
+    /* Write fence evidence: refused writes, and the LBA of the first one. */
+    ULONG WriteFenceRejects;
+    ULONGLONG WriteFenceFirstRejectLba;
 
     BOOLEAN ResourcesMapped;
     /*
