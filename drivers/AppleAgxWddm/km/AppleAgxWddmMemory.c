@@ -3685,11 +3685,18 @@ NTSTATUS AgxwCaptureAllocationShadowSourceForDiagnosticsLocked(
     if (source_mapping == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    /* This is observation only: use the same all-CPU clean and the same
-     * cache-compatible source alias as the production gather, then snapshot
+    /* This is observation only: the same mapping and the same clean as the
+     * production copy (AgxwMemoryCopySourceIntoShadowLocked), then snapshot
      * both sides without changing either ownership or dirty state. */
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    if (record->Alias.CacheType == MmCached)
+        AgxwCleanDcachePoc(source_mapping, NTASI_AGX_BO_UAT_PAGE_SIZE);
+    else
+        __dsb(_ARM64_BARRIER_SY);
+#else
     KeFlushIoBuffers(record->Alias.Mdl, FALSE, TRUE);
     KeMemoryBarrier();
+#endif
     RtlCopyMemory(
         SourceBytes,
         (const uint8_t *)source_mapping + page_offset,
@@ -3705,6 +3712,36 @@ NTSTATUS AgxwCaptureAllocationShadowSourceForDiagnosticsLocked(
     *SourcePhysicalAddress =
         record->Page.source_pa[subpage] + subpage_offset;
     return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+ULONG AgxwDescribeShadowPageLocked(PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress)
+{
+    AGXW_ALLOCATION *allocation;
+    PAGXW_ALLOCATION_FALLBACK_RECORD record;
+    SIZE_T page_index;
+    ULONG flags = AGXW_PAGE_LOOKED;
+    NTSTATUS status = AgxwFindAllocationShadowPhysicalLocked(
+        Adapter, PhysicalAddress, &allocation, &page_index);
+
+    if (status == STATUS_NOT_FOUND)
+        return flags;
+    if (!NT_SUCCESS(status))
+        return flags | AGXW_PAGE_COMPARE_FAILED;
+    flags |= AGXW_PAGE_SHADOW;
+    record = AgxwMemoryFallbackAtLocked(allocation, page_index);
+    if (record == NULL)
+        return flags | AGXW_PAGE_COMPARE_FAILED;
+    if (record->Page.gpu_dirty != 0u ||
+        AgxwShadowSlabHasActiveGpuWriteLocked(Adapter, PhysicalAddress))
+        flags |= AGXW_PAGE_GPU_WRITTEN;
+    if (record->Page.cpu_authoritative != 0u)
+        flags |= AGXW_PAGE_CPU_AUTHORITY;
+    if (AgxwAllocationOwnsCanonicalBacking(allocation))
+        flags |= AGXW_PAGE_SHADOW_IS_ORIGINAL;
+    if (allocation->Plan.explicit_cpu_sync != 0u)
+        flags |= AGXW_PAGE_EXPLICIT_SYNC;
+    return flags;
 }
 
 /* A direct 64-KiB VidMm allocation leaf and AGX share physical storage, but
@@ -3826,6 +3863,7 @@ VOID AgxwDirectFlushRunBeginAccounted(
         AgxwDiagnosticsCountersEnabled(Adapter);
     Run->CensusPublished = FALSE;
     Run->HostWritesReleased = FALSE;
+    Run->CleanByAddress = FALSE;
     Run->WcCertificateDevice = NULL;
     Run->ReadRangeCertDevice = NULL;
     Run->WcCertificatePublished = FALSE;
@@ -3934,7 +3972,12 @@ static NTSTATUS AgxwDirectFlushRunPublishLocked(
         Run->Usable = FALSE;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    KeFlushIoBuffers(mdl, Run->DeviceWritesMemory, TRUE);
+    if (Run->CleanByAddress)
+        AgxwCleanDcachePoc(
+            mapped_address,
+            (SIZE_T)Run->PageCount * NTASI_AGX_BO_UAT_PAGE_SIZE);
+    else
+        KeFlushIoBuffers(mdl, Run->DeviceWritesMemory, TRUE);
     KeMemoryBarrier();
     MmUnmapLockedPages(mapped_address, mdl);
     mdl->MdlFlags &= ~MDL_PAGES_LOCKED;

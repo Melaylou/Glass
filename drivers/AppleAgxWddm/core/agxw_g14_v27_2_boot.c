@@ -200,36 +200,61 @@ static void stall_step(struct agxw_g17_boot *b, uint32_t us)
 
 /* ---- Handoff Dekker Lock (ctx 1..63 TTBAT synchronization) ------------------------- */
 
+/* Linux mmu.rs Handoff::lock/unlock, as the 13.5 path and agxw_agx3_boot.c: turn != 0 is the
+ * firmware's turn. The driver steps back while it is, and gives the turn away at release only:
+ * firmware that stepped back waits for that. One WAIT_HANDOFF_US budget for the whole attempt. */
+static void handoff_set_ap(struct agxw_g17_boot *b, uint8_t *h, uint8_t held)
+{
+    *(volatile uint8_t *)(h + G14V27_HANDOFF_LOCK_AP_OFF) = held;
+    clean_poc(b, h + G14V27_HANDOFF_LOCK_AP_OFF, 16u);
+    barrier(b);
+}
+
 static int handoff_lock(struct agxw_g17_boot *b)
 {
     uint8_t *h = b->config.regions[AGXW_G17_REGION_HANDOFF].cpu;
+    struct agxw_g14v27_boot_state *s = (struct agxw_g14v27_boot_state *)b->g14;
+    const volatile uint8_t *lock_fw;
+    const volatile uint32_t *turn;
     uint64_t t0;
-    uint32_t iter;
+    uint32_t iter = 0u;
+    int stepped_back = 0;
 
     if (h == NULL)
         return AGXW_G17_BOOT_ERR_STATE;
+    lock_fw = (const volatile uint8_t *)(h + G14V27_HANDOFF_LOCK_FW_OFF);
+    turn = (const volatile uint32_t *)(h + G14V27_HANDOFF_TURN_OFF);
 
-    *(volatile uint8_t *)(h + G14V27_HANDOFF_LOCK_AP_OFF) = 1u;
-    *(volatile uint32_t *)(h + G14V27_HANDOFF_TURN_OFF) = 1u;
-    clean_poc(b, h + G14V27_HANDOFF_LOCK_AP_OFF, 16u);
-    barrier(b);
-
+    handoff_set_ap(b, h, 1u);
     t0 = now_ticks(b);
-    for (iter = 0u; iter < 50000u; iter++)
+    while (stepped_back || *lock_fw != 0u)
     {
-        uint8_t fw_lock = *(volatile uint8_t *)(h + G14V27_HANDOFF_LOCK_FW_OFF);
-        uint32_t turn = *(volatile uint32_t *)(h + G14V27_HANDOFF_TURN_OFF);
-        if (fw_lock == 0u || turn != 1u)
-            return 0;
-        if (elapsed_us(b, t0) >= WAIT_HANDOFF_US)
-            break;
+        if (iter == 0u && s != NULL)
+            s->handoff_contended++;
+        if (!stepped_back && *turn != 0u)
+        {
+            handoff_set_ap(b, h, 0u);
+            stepped_back = 1;
+            if (s != NULL)
+                s->handoff_step_backs++;
+        }
+        else if (stepped_back && *turn == 0u)
+        {
+            handoff_set_ap(b, h, 1u);
+            stepped_back = 0;
+            continue;
+        }
+        if (++iter >= 50000u || elapsed_us(b, t0) >= WAIT_HANDOFF_US)
+        {
+            handoff_set_ap(b, h, 0u);
+            if (s != NULL)
+                s->handoff_timeouts++;
+            return AGXW_G17_BOOT_ERR_TIMEOUT;
+        }
         stall_step(b, 1u);
     }
-
-    *(volatile uint8_t *)(h + G14V27_HANDOFF_LOCK_AP_OFF) = 0u;
-    clean_poc(b, h + G14V27_HANDOFF_LOCK_AP_OFF, 16u);
     barrier(b);
-    return AGXW_G17_BOOT_ERR_TIMEOUT;
+    return 0;
 }
 
 static void handoff_unlock(struct agxw_g17_boot *b)
@@ -237,10 +262,10 @@ static void handoff_unlock(struct agxw_g17_boot *b)
     uint8_t *h = b->config.regions[AGXW_G17_REGION_HANDOFF].cpu;
     if (h == NULL)
         return;
-    barrier(b);
-    h[G14V27_HANDOFF_LOCK_AP_OFF] = 0u;
+    *(volatile uint32_t *)(h + G14V27_HANDOFF_TURN_OFF) = 1u;
     clean_poc(b, h + G14V27_HANDOFF_LOCK_AP_OFF, 16u);
     barrier(b);
+    handoff_set_ap(b, h, 0u);
 }
 
 /* ---- Single-ASC Mailbox & RTKit v12 Transport -------------------------------------- */
@@ -1089,6 +1114,119 @@ static void put_aux_pstates(uint8_t *hw, size_t at)
     }
 }
 
+/* num / den as IEEE-754 single bits, rounded to nearest: the kernel has no floating point.
+ * num < 2^32 and 0 < den < 2^32. */
+static uint32_t f32_ratio(uint64_t num, uint64_t den)
+{
+    int32_t exponent = 127 + 23;
+    uint64_t q;
+
+    if (num == 0u || den == 0u)
+        return 0u;
+    while (num < (den << 23))
+    {
+        num <<= 1;
+        exponent--;
+    }
+    while (num >= (den << 24))
+    {
+        den <<= 1;
+        exponent++;
+    }
+    q = (num + den / 2u) / den;
+    if (q == (UINT64_C(1) << 24))
+    {
+        q >>= 1;
+        exponent++;
+    }
+    return ((uint32_t)exponent << 23) | ((uint32_t)q & 0x7fffffu);
+}
+
+/* The chip's operating points, power and loop constants. T600x needs Aura's table; the other
+ * chips keep the T8103 values this backend has always written. */
+static int init_power(struct agxw_g14v27_boot_state *s, const struct agxw_g17_boot_config *config)
+{
+    struct agxw_g14v27_power *p = &s->pwr;
+    const uint32_t top = G14V27_T8103_MAX_PSTATE;
+    const uint32_t base = G14V27_T8103_BASE_PSTATE;
+    uint32_t i, j;
+
+    memset(p, 0, sizeof(*p));
+    if (agxw_g14v27_is_t600x(s->chip->chip_id) == 0u)
+    {
+        p->rails = 1u;
+        for (i = 0u; i < G14V27_T8103_OPP_COUNT; i++)
+        {
+            p->freq_mhz[i] = g14v27_t8103_freq_mhz[i];
+            p->core_mv[0][i] = g14v27_t8103_volt_mv[i];
+            p->sram_mv[0][i] = g14v27_t8103_sram_mv[i];
+            p->rel_a_f32[i] = g14v27_t8103_rel_a_f32[i];
+            p->rel_b_f32[i] = g14v27_t8103_rel_b_f32[i];
+        }
+        p->max_power_mw = G14V27_T8103_MAX_POWER_MW;
+        p->max_power_f32 = G14V27_PWR_MAX_POWER_F32;
+        p->pstate_related_k_f32 = G14V27_PWR_PSTATE_RELATED_K;
+        p->avg_ki_dt = G14V27_AVG_PWR_KI_DT;
+        p->avg_kp = G14V27_AVG_PWR_KP;
+        p->fast_ki_dt = G14V27_FAST_DIE0_KI_DT;
+        p->fast_kp = G14V27_FAST_DIE0_KP;
+        p->ppm_ki_dt = G14V27_PPM_KI_DT;
+        p->ppm_kp = G14V27_PPM_KP;
+        p->perf_ki = G14V27_PERF_KI;
+        p->perf_kp = G14V27_PERF_KP;
+        p->boost_min_util = 100u;
+        p->boost_ce_step = 25u;
+        p->unk_87c = (uint32_t)(int32_t)-220;
+        p->unk_8cc = 9880u;
+        p->unk_e24 = 112u;
+        /* T8103 power zone 0 from t8103.dtsi: <30000 100 6875> */
+        p->zone0[0] = 30000u;
+        p->zone0[1] = 29900u;
+        p->zone0[2] = 6875u;
+        return 0;
+    }
+
+    if (config->g14_opp.clusters != G14V27_T600X_CLUSTERS)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    p->t600x = 1u;
+    p->rails = G14V27_T600X_CLUSTERS;
+    /* The ADT has one perf-states-sram table per cluster, so every lane is written. */
+    p->sram_lanes = G14V27_HW_PERF_LANES;
+    p->max_power_mw = config->g14_opp.power_mw[top];
+    for (i = 0u; i < G14V27_T600X_STATES; i++)
+    {
+        p->freq_mhz[i] = config->g14_opp.freq_hz[i] / 1000000u;
+        for (j = 0u; j < G14V27_T600X_CLUSTERS; j++)
+        {
+            p->core_mv[j][i] = config->g14_opp.core_mv[j][i];
+            p->sram_mv[j][i] = config->g14_opp.sram_mv[j][i];
+        }
+        p->rel_a_f32[i] =
+            f32_ratio((uint64_t)(config->g14_opp.power_mw[i] - config->g14_opp.power_mw[0]) * 100u,
+                      p->max_power_mw - config->g14_opp.power_mw[0]);
+        if (i > base)
+            p->rel_b_f32[i] = f32_ratio(
+                (uint64_t)(config->g14_opp.freq_hz[i] - config->g14_opp.freq_hz[base]) * 100u,
+                config->g14_opp.freq_hz[top] - config->g14_opp.freq_hz[base]);
+    }
+    p->max_power_f32 = f32_ratio(p->max_power_mw, 1u);
+    p->pstate_related_k_f32 = UINT32_C(0x80000000) | f32_ratio(top * 100u, p->max_power_mw);
+    p->avg_ki_dt = G14V27_T600X_AVG_PWR_KI_DT;
+    p->avg_kp = G14V27_T600X_AVG_PWR_KP;
+    p->fast_ki_dt = G14V27_T600X_FAST_DIE0_KI_DT;
+    p->fast_kp = G14V27_T600X_FAST_DIE0_KP;
+    p->ppm_ki_dt = G14V27_T600X_PPM_KI_DT;
+    p->ppm_kp = G14V27_T600X_PPM_KP;
+    p->perf_ki = G14V27_T600X_PERF_KI;
+    p->perf_kp = G14V27_T600X_PERF_KP;
+    p->boost_min_util = 90u;
+    p->boost_ce_step = 50u;
+    p->unk_87c = 900u;
+    p->unk_8cc = 11000u;
+    p->unk_e24 = 125u;
+    return 0;
+}
+
 static int build_hardware(struct agxw_g17_boot *b, struct agxw_g14v27_boot_state *s)
 {
     const struct agxw_g14v27_chip_spec *chip = s->chip;
@@ -1268,7 +1406,12 @@ static int build_hardware(struct agxw_g17_boot *b, struct agxw_g14v27_boot_state
         st32(hw, 0x277cu + s273, 0x10000u);
         st32(hw, 0x2780u + s273, 0x10000u);
         memset(hw + 0x26d0u, 0xff, 0x30u);
-        sram_lanes = 1u;
+        if (s->pwr.t600x != 0u)
+        {
+            st64(hw, 0x1040u, 4u); /* db.unk_4e0 */
+            st32(hw, 0x109cu, 1u); /* db.unk_534 */
+        }
+        sram_lanes = s->pwr.sram_lanes != 0u ? s->pwr.sram_lanes : 1u;
     }
     else
     {
@@ -1329,18 +1472,19 @@ static int build_hardware(struct agxw_g17_boot *b, struct agxw_g14v27_boot_state
     for (i = 0u; i < G14V27_T8103_OPP_COUNT; i++)
     {
         size_t row = (size_t)i * G14V27_HW_PERF_ROW_STRIDE;
-        st32(hw, G14V27_HW_PERF_FREQ_OFF + (size_t)i * 4u, g14v27_t8103_freq_mhz[i]);
+        st32(hw, G14V27_HW_PERF_FREQ_OFF + (size_t)i * 4u, s->pwr.freq_mhz[i]);
         st32(hw, G14V27_HW_PERF_SCALE_OFF + (size_t)i * 4u, G14V27_SRAM_K_1_02);
-        st32(hw, G14V27_HW_PERF_REL_A_OFF + (size_t)i * 4u, g14v27_t8103_rel_a_f32[i]);
+        st32(hw, G14V27_HW_PERF_REL_A_OFF + (size_t)i * 4u, s->pwr.rel_a_f32[i]);
         if (i > G14V27_T8103_BASE_PSTATE)
-            st32(hw, G14V27_HW_PERF_REL_B_OFF + (size_t)i * 4u, g14v27_t8103_rel_b_f32[i]);
+            st32(hw, G14V27_HW_PERF_REL_B_OFF + (size_t)i * 4u, s->pwr.rel_b_f32[i]);
         for (lane = 0u; lane < G14V27_HW_PERF_LANES; lane++)
         {
+            uint32_t rail = lane < s->pwr.rails ? lane : 0u;
             st32(hw, G14V27_HW_PERF_CORE_VOLT_OFF + row + (size_t)lane * 4u,
-                 g14v27_t8103_volt_mv[i]);
+                 s->pwr.core_mv[rail][i]);
             if (lane < sram_lanes)
                 st32(hw, G14V27_HW_PERF_SRAM_VOLT_OFF + row + (size_t)lane * 4u,
-                     g14v27_t8103_sram_mv[i]);
+                     s->pwr.sram_mv[rail][i]);
         }
     }
     for (i = 0u; i < G14V27_HW_PERF_ROWS; i++)
@@ -1383,33 +1527,33 @@ static int build_controller(struct agxw_g17_boot *b, struct agxw_g14v27_boot_sta
     st32(p, g14_ctrl_at(is_x, 0x09dcu), G14V27_PWR_FILTER_A);
     st32(p, g14_ctrl_at(is_x, 0x09e4u), G14V27_PWR_KI);
     st32(p, g14_ctrl_at(is_x, 0x09ecu), 0u);
-    st32(p, g14_ctrl_at(is_x, 0x09f0u), G14V27_PWR_MAX_POWER_F32);
+    st32(p, g14_ctrl_at(is_x, 0x09f0u), s->pwr.max_power_f32);
     st32(p, g14_ctrl_at(is_x, 0x09f4u), G14V27_PWR_KP);
-    st32(p, g14_ctrl_at(is_x, 0x09fcu), G14V27_PWR_PSTATE_RELATED_K);
+    st32(p, g14_ctrl_at(is_x, 0x09fcu), s->pwr.pstate_related_k_f32);
     st32(p, g14_ctrl_at(is_x, 0x0a00u), 40u);
     st32(p, g14_ctrl_at(is_x, 0x0a04u), max_state);
     st32(p, g14_ctrl_at(is_x, 0x0a08u), max_state);
-    st32(p, g14_ctrl_at(is_x, 0x0a14u), G14V27_T8103_MAX_POWER_MW);
+    st32(p, g14_ctrl_at(is_x, 0x0a14u), s->pwr.max_power_mw);
     st32(p, g14_ctrl_at(is_x, 0x0a48u), max_state);
 
     /* PPM limiter */
     st32(p, g14_ctrl_at(is_x, 0x0a80u), ppm_samples * 4u);
     st32(p, g14_ctrl_at(is_x, 0x0a8cu), G14V27_PPM_FILTER_A_NEG);
     st32(p, g14_ctrl_at(is_x, 0x0a94u), G14V27_PPM_FILTER_A);
-    st32(p, g14_ctrl_at(is_x, 0x0a9cu), G14V27_PPM_KI_DT);
+    st32(p, g14_ctrl_at(is_x, 0x0a9cu), s->pwr.ppm_ki_dt);
     st32(p, g14_ctrl_at(is_x, 0x0aa8u), G14V27_F32_65536_0);
-    st32(p, g14_ctrl_at(is_x, 0x0aacu), G14V27_PPM_KP);
+    st32(p, g14_ctrl_at(is_x, 0x0aacu), s->pwr.ppm_kp);
     st32(p, g14_ctrl_at(is_x, 0x0ab8u), 40u);
     st32(p, g14_ctrl_at(is_x, 0x0abcu), max_state);
-    st32(p, g14_ctrl_at(is_x, 0x0accu), G14V27_T8103_MAX_POWER_MW);
+    st32(p, g14_ctrl_at(is_x, 0x0accu), s->pwr.max_power_mw);
     st32(p, g14_ctrl_at(is_x, 0x0ad8u), ppm_samples);
     st64(p, g14_ctrl_at(is_x, 0x0ae0u),
          (uint64_t)ppm_samples * (uint64_t)G14V27_T8103_PWR_SAMPLE_AIC_CLKS);
 
     /* Performance utilization governor */
     st32(p, g14_ctrl_at(is_x, 0x0b38u), 85u);
-    st32(p, g14_ctrl_at(is_x, 0x0b40u), 100u);
-    st32(p, g14_ctrl_at(is_x, 0x0b44u), 25u);
+    st32(p, g14_ctrl_at(is_x, 0x0b40u), s->pwr.boost_min_util);
+    st32(p, g14_ctrl_at(is_x, 0x0b44u), s->pwr.boost_ce_step);
     st32(p, g14_ctrl_at(is_x, 0x0b48u), 6u);
     st32(p, g14_ctrl_at(is_x, 0x0b4cu), 1u);
     st32(p, g14_ctrl_at(is_x, 0x0b50u), 6u);
@@ -1419,11 +1563,11 @@ static int build_controller(struct agxw_g17_boot *b, struct agxw_g14v27_boot_sta
     st32(p, g14_ctrl_at(is_x, 0x0b60u), G14V27_PERF_FILTER_A2_NEG);
     st32(p, g14_ctrl_at(is_x, 0x0b64u), G14V27_PERF_FILTER_A);
     st32(p, g14_ctrl_at(is_x, 0x0b68u), G14V27_PERF_FILTER_A2);
-    st32(p, g14_ctrl_at(is_x, 0x0b6cu), G14V27_PERF_KI);
+    st32(p, g14_ctrl_at(is_x, 0x0b6cu), s->pwr.perf_ki);
     st32(p, g14_ctrl_at(is_x, 0x0b70u), G14V27_PERF_KI2);
     st32(p, g14_ctrl_at(is_x, 0x0b74u), 0u);
     st32(p, g14_ctrl_at(is_x, 0x0b78u), G14V27_F32_95_0);
-    st32(p, g14_ctrl_at(is_x, 0x0b7cu), G14V27_PERF_KP);
+    st32(p, g14_ctrl_at(is_x, 0x0b7cu), s->pwr.perf_kp);
     st32(p, g14_ctrl_at(is_x, 0x0b80u), G14V27_PERF_KP2);
     st32(p, g14_ctrl_at(is_x, 0x0b84u), G14V27_BOOST_STATE_UNK_K);
     st32(p, g14_ctrl_at(is_x, 0x0b88u), base_state);
@@ -1440,35 +1584,35 @@ static int build_controller(struct agxw_g17_boot *b, struct agxw_g14v27_boot_sta
     st32(p, g14_ctrl_at(is_x, 0x222cu), max_state);
     st64(p, g14_ctrl_at(is_x, 0x2278u), s->chip->fast_sensor_mask[0]);
     st32(p, g14_ctrl_at(is_x, 0x2280u), 8000u);
-    st32(p, g14_ctrl_at(is_x, 0x2284u), (uint32_t)(int32_t)-220);
+    st32(p, g14_ctrl_at(is_x, 0x2284u), s->pwr.unk_87c);
     st32(p, g14_ctrl_at(is_x, 0x2288u), 4u);
     st32(p, g14_ctrl_at(is_x, 0x229cu), G14V27_F32_1_0);
-    st32(p, g14_ctrl_at(is_x, 0x22a4u), G14V27_FAST_DIE0_KI_DT);
+    st32(p, g14_ctrl_at(is_x, 0x22a4u), s->pwr.fast_ki_dt);
     st32(p, g14_ctrl_at(is_x, 0x22b0u), G14V27_F32_65536_0);
-    st32(p, g14_ctrl_at(is_x, 0x22b4u), G14V27_FAST_DIE0_KP);
+    st32(p, g14_ctrl_at(is_x, 0x22b4u), s->pwr.fast_kp);
     st32(p, g14_ctrl_at(is_x, 0x22c0u), 40u);
     st32(p, g14_ctrl_at(is_x, 0x22c4u), max_state);
     st32(p, g14_ctrl_at(is_x, 0x22c8u), max_state);
-    st32(p, g14_ctrl_at(is_x, 0x22d4u), 9880u);
+    st32(p, g14_ctrl_at(is_x, 0x22d4u), s->pwr.unk_8cc);
     st32(p, g14_ctrl_at(is_x, 0x2308u), max_state);
 
     /* Average power loop */
     st32(p, g14_ctrl_at(is_x, 0x2880u), max_state);
     st32(p, g14_ctrl_at(is_x, 0x28e8u), 0u);
-    st32(p, g14_ctrl_at(is_x, 0x28f0u), G14V27_T8103_MAX_POWER_MW);
-    st32(p, g14_ctrl_at(is_x, 0x28f4u), G14V27_T8103_MAX_POWER_MW);
-    st32(p, g14_ctrl_at(is_x, 0x28f8u), G14V27_T8103_MAX_POWER_MW);
+    st32(p, g14_ctrl_at(is_x, 0x28f0u), s->pwr.max_power_mw);
+    st32(p, g14_ctrl_at(is_x, 0x28f4u), s->pwr.max_power_mw);
+    st32(p, g14_ctrl_at(is_x, 0x28f8u), s->pwr.max_power_mw);
     st32(p, g14_ctrl_at(is_x, 0x2904u), G14V27_AVG_TGT_FILTER_A_NEG);
     st32(p, g14_ctrl_at(is_x, 0x2908u), G14V27_AVG_TGT_FILTER_A);
     st32(p, g14_ctrl_at(is_x, 0x29f0u), G14V27_AVG_PWR_FILTER_A_NEG);
     st32(p, g14_ctrl_at(is_x, 0x29f8u), G14V27_AVG_PWR_FILTER_A);
-    st32(p, g14_ctrl_at(is_x, 0x2a00u), G14V27_AVG_PWR_KI_DT);
+    st32(p, g14_ctrl_at(is_x, 0x2a00u), s->pwr.avg_ki_dt);
     st32(p, g14_ctrl_at(is_x, 0x2a0cu), G14V27_F32_65536_0);
-    st32(p, g14_ctrl_at(is_x, 0x2a10u), G14V27_AVG_PWR_KP);
+    st32(p, g14_ctrl_at(is_x, 0x2a10u), s->pwr.avg_kp);
     st32(p, g14_ctrl_at(is_x, 0x2a1cu), 40u);
     st32(p, g14_ctrl_at(is_x, 0x2a20u), max_state);
-    st32(p, g14_ctrl_at(is_x, 0x2a2cu), G14V27_PWR_MAX_POWER_F32);
-    st32(p, g14_ctrl_at(is_x, 0x2a30u), G14V27_T8103_MAX_POWER_MW);
+    st32(p, g14_ctrl_at(is_x, 0x2a2cu), s->pwr.max_power_f32);
+    st32(p, g14_ctrl_at(is_x, 0x2a30u), s->pwr.max_power_mw);
 
     /* SE controller */
     st32(p, g14_ctrl_at(is_x, 0x2b80u), G14V27_SE_FILTER_A_NEG);
@@ -1488,12 +1632,31 @@ static int build_controller(struct agxw_g17_boot *b, struct agxw_g14v27_boot_sta
 
     /* SoC-hot sensors & generation pointer */
     st64(p, g14_ctrl_at(is_x, 0x2f28u), s->chip->fast_sensor_mask[0]);
-    st32(p, g14_ctrl_at(is_x, 0x2f30u), 112u);
+    st32(p, g14_ctrl_at(is_x, 0x2f30u), s->pwr.unk_e24);
     st32(p, g14_ctrl_at(is_x, 0x2f34u), 1u);
     st64(p, g14_ctrl_at(is_x, 0x3b98u), s->extra.va + 0x80u);
     st64(p, g14_ctrl_at(is_x, 0x3ba0u), s->chip->fast_sensor_mask_alt[0]);
     st32(p, g14_ctrl_at(is_x, 0x3ba8u), 1u);
     st32(p, g14_ctrl_at(is_x, 0x6ac8u), 1u);
+
+    if (s->pwr.t600x != 0u)
+    {
+        /* Per-sensor corrections (unk_coef_a, unk_coef_b), indexed by fast-die sensor id; eight
+         * sensors per cluster. The second die of T6002 mirrors the first. */
+        uint32_t sid;
+        for (sid = 0u; sid < 64u; sid++)
+        {
+            uint32_t cluster = sid / 8u;
+            if (((s->chip->fast_sensor_mask[0] >> sid) & 1u) == 0u)
+                continue;
+            if (cluster >= G14V27_T600X_CLUSTERS)
+                cluster = 7u - cluster;
+            st32(p, 0x2320u + 4u * sid, g14v27_t600x_coef_a[cluster]);
+            st32(p, 0x2420u + 4u * sid, g14v27_t600x_coef_a[cluster]);
+            st32(p, 0x2f38u + 4u * sid, G14V27_T600X_COEF_B);
+            st32(p, 0x3038u + 4u * sid, G14V27_T600X_COEF_B);
+        }
+    }
 
     if (is_x)
     {
@@ -1543,7 +1706,7 @@ static int build_globals_and_power(struct agxw_g17_boot *b, struct agxw_g14v27_b
     st32(g, g14_glb_at(is_x, 0x0060u), 0x10000u);
     st32(g, g14_glb_at(is_x, 0x0064u), 0x10000u);
     st32(g, g14_glb_at(is_x, 0x0068u), 0x30000u);
-    st32(g, g14_glb_at(is_x, 0x0084u), G14V27_T8103_MAX_POWER_MW);
+    st32(g, g14_glb_at(is_x, 0x0084u), s->pwr.max_power_mw);
     st32(g, g14_glb_at(is_x, 0x0088u), ceiling);
     st32(g, g14_glb_at(is_x, 0x008cu), ceiling);
     st32(g, g14_glb_at(is_x, 0x0098u), ceiling);
@@ -1564,6 +1727,18 @@ static int build_globals_and_power(struct agxw_g17_boot *b, struct agxw_g14v27_b
         memset(g + 0x0ecu, 0xff, 0x128u - 0x0ecu);
         memset(g + 0x1bcu, 0xff, 0x1d0u - 0x1bcu);
         memset(g + 0x1dcu, 0xff, 0x1e8u - 0x1dcu);
+        if (s->pwr.t600x != 0u)
+        {
+            /* shared2_tab and shared2_unk_508 of hw/t600x.rs */
+            static const uint32_t shared2[10] = {
+                UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 0x2aau,
+                0xaaau,     UINT32_MAX, UINT32_MAX, 0u,         0u,
+            };
+            uint32_t i;
+            for (i = 0u; i < 10u; i++)
+                st32(g, 0x01b4u + (size_t)i * 4u, shared2[i]);
+            st32(g, 0x06bcu, 0xcc00001u);
+        }
     }
     st32(g, g14_glb_at(is_x, 0x07ecu), 1u);
     st32(g, g14_glb_at(is_x, 0x07f0u), 1u);
@@ -1600,27 +1775,26 @@ static int build_globals_and_power(struct agxw_g17_boot *b, struct agxw_g14v27_b
 
     st32(pw, 0x00cu, 0u);
     st32(pw, 0x010u, 1000u / G14V27_T8103_PWR_SAMPLE_MS); /* 125 */
-    st32(pw, 0x014u, G14V27_AVG_PWR_KI_DT);
-    st32(pw, 0x018u, G14V27_AVG_PWR_KP);
+    st32(pw, 0x014u, s->pwr.avg_ki_dt);
+    st32(pw, 0x018u, s->pwr.avg_kp);
     st32(pw, 0x01cu, 40u);
     st32(pw, 0x020u, 125u);
-    /* T8103 power zone 0 from t8103.dtsi: <30000 100 6875> */
-    st32(pw, 0x024u, 30000u);
-    st32(pw, 0x028u, 29900u);
-    st32(pw, 0x02cu, 6875u);
-    st32(pw, 0x0c8u, 9880u);
+    st32(pw, 0x024u, s->pwr.zone0[0]);
+    st32(pw, 0x028u, s->pwr.zone0[1]);
+    st32(pw, 0x02cu, s->pwr.zone0[2]);
+    st32(pw, 0x0c8u, s->pwr.unk_8cc);
     st32(pw, 0x0ccu, 8000u);
-    st32(pw, 0x0d0u, (uint32_t)(int32_t)-220);
-    st32(pw, 0x0d8u, G14V27_FAST_DIE0_KP);
-    st32(pw, 0x0dcu, G14V27_FAST_DIE0_KI_DT);
+    st32(pw, 0x0d0u, s->pwr.unk_87c);
+    st32(pw, 0x0d8u, s->pwr.fast_kp);
+    st32(pw, 0x0dcu, s->pwr.fast_ki_dt);
     st32(pw, 0x0f0u, 9900u);
     st32(pw, 0x0f4u, 200u);
     st32(pw, 0x108u, G14V27_F32_100_0);
     st32(pw, 0x10cu, G14V27_F32_400_0);
     st32(pw, 0x110u, 200u);
-    st32(pw, 0x12cu, G14V27_T8103_MAX_POWER_MW);
-    st32(pw, 0x130u, G14V27_PPM_KP);
-    st32(pw, 0x134u, G14V27_PPM_KI_DT);
+    st32(pw, 0x12cu, s->pwr.max_power_mw);
+    st32(pw, 0x130u, s->pwr.ppm_kp);
+    st32(pw, 0x134u, s->pwr.ppm_ki_dt);
     st32(pw, 0x5e0u, 1u);
     st32(pw, 0x5e4u, 0x1bu);
     st32(pw, 0x624u, G14V27_F32_15_0);
@@ -1740,33 +1914,36 @@ static int init_command_pool(struct agxw_g17_boot *b, struct agxw_g14v27_boot_st
     uint32_t i;
     int st;
 
+    /* As Linux gpu/v27_2.rs CommandPool: everything the host rewrites on slot reuse is
+     * ASC-uncached and double-buffered, because the firmware may still read the records of a
+     * retired slot after it cleared tracking +0x94. */
     memset(p, 0, sizeof(*p));
     if ((st = agxw_g14_v27_2_boot_alloc_fw(
              b, cmd_arena, 2u * G14V27_POOL_SLOTS * G14V27_CMD_STRIDE,
              cmd_prot, &p->commands)) != 0 ||
         (st = agxw_g14_v27_2_boot_alloc_fw(
-             b, G14V27_ARENA_PRIV, G14V27_POOL_SLOTS * G14V27_STREAM_STRIDE,
-             G14V27_PROT_FW_PRIV_RW, &p->streams)) != 0 ||
+             b, G14V27_ARENA_SHARED, 2u * G14V27_POOL_SLOTS * G14V27_STREAM_STRIDE,
+             G14V27_PROT_FW_SHARED_RW, &p->streams)) != 0 ||
         (st = agxw_g14_v27_2_boot_alloc_fw(
-             b, G14V27_ARENA_PRIV, G14V27_POOL_SLOTS * G14V27_TRACKING_STRIDE,
-             G14V27_PROT_FW_PRIV_RW, &p->tracking)) != 0 ||
+             b, G14V27_ARENA_SHARED, 2u * G14V27_POOL_SLOTS * G14V27_TRACKING_STRIDE,
+             G14V27_PROT_FW_SHARED_RW, &p->tracking)) != 0 ||
         (st = agxw_g14_v27_2_boot_alloc_fw(
-             b, G14V27_ARENA_SHARED, G14V27_POOL_SLOTS * G14V27_CURSOR_STRIDE,
+             b, G14V27_ARENA_SHARED, 2u * G14V27_POOL_SLOTS * G14V27_CURSOR_STRIDE,
              G14V27_PROT_FW_SHARED_RW, &p->cursors)) != 0 ||
         (st = agxw_g14_v27_2_boot_alloc_fw(
-             b, G14V27_ARENA_SHARED, G14V27_POOL_SLOTS * G14V27_STAMP_STRIDE,
+             b, G14V27_ARENA_SHARED, 2u * G14V27_POOL_SLOTS * G14V27_STAMP_STRIDE,
              G14V27_PROT_FW_SHARED_RW, &p->stamps)) != 0 ||
         (st = agxw_g14_v27_2_boot_alloc_fw(
              b, G14V27_ARENA_TIMESTAMP, (uint32_t)PAGE_SIZE,
              G14V27_PROT_FW_SHARED_RW, &p->render_ts)) != 0)
         return st;
 
-    for (i = 0u; i < G14V27_POOL_SLOTS; i++)
+    for (i = 0u; i < 2u * G14V27_POOL_SLOTS; i++)
     {
         st64(p->tracking.buf.cpu, (size_t)i * G14V27_TRACKING_STRIDE,
              p->cursors.va + (uint64_t)i * G14V27_CURSOR_STRIDE);
     }
-    clean_poc(b, p->tracking.buf.cpu, G14V27_POOL_SLOTS * G14V27_TRACKING_STRIDE);
+    clean_poc(b, p->tracking.buf.cpu, 2u * G14V27_POOL_SLOTS * G14V27_TRACKING_STRIDE);
     return 0;
 }
 
@@ -1852,10 +2029,9 @@ static int build_root_graph(struct agxw_g17_boot *b, struct agxw_g14v27_boot_sta
     for (i = 0u; i < G14V27_CHANNEL_COUNT; i++)
     {
         uint32_t sz = channel_alloc_size(i);
-        int is_tx_ring = (i < 26u && (i % 2u) == 1u);
-        uint32_t arena = is_tx_ring ? G14V27_ARENA_PRIV : G14V27_ARENA_SHARED;
-        uint32_t prot = is_tx_ring ? G14V27_PROT_FW_PRIV_RW : G14V27_PROT_FW_SHARED_RW;
-        st = agxw_g14_v27_2_boot_alloc_fw(b, arena, sz, prot, &s->channels[i]);
+        /* All rings ASC-uncached: the host rewrites TX entries on wrap (gpu/v27_2.rs). */
+        st = agxw_g14_v27_2_boot_alloc_fw(b, G14V27_ARENA_SHARED, sz, G14V27_PROT_FW_SHARED_RW,
+                                          &s->channels[i]);
         if (st != 0)
             return st;
     }
@@ -2353,6 +2529,13 @@ static int admit_clock(struct agxw_g17_boot *b, const struct agxw_g17_boot_confi
     return 0;
 }
 
+static void enter_stage(struct agxw_g17_boot *b, uint32_t stage)
+{
+    b->trace.stage = stage;
+    if (b->ops.on_stage != NULL)
+        b->ops.on_stage(b->ops.context, stage);
+}
+
 static int fail_boot(struct agxw_g17_boot *b, uint32_t stage, int status, uint64_t detail)
 {
     b->trace.stage = stage;
@@ -2392,7 +2575,7 @@ int agxw_g14_v27_2_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_
     b->trace.magic = AGXW_G17_TRACE_MAGIC;
     b->trace.version = AGXW_G17_TRACE_VERSION;
     b->trace.size = (uint32_t)sizeof(b->trace);
-    b->trace.stage = AGXW_G17_STAGE_ADMIT;
+    enter_stage(b, AGXW_G17_STAGE_ADMIT);
     b->roles[AGXW_G17_ROLE_GFX].window = AGXW_G17_WINDOW_GFX;
 
     /* 1. Admit regions and clock */
@@ -2423,6 +2606,9 @@ int agxw_g14_v27_2_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_
     memset(s, 0, sizeof(*s));
     s->self_buf = state_buf;
     s->chip = agxw_g14v27_chip_lookup(config->chip_id);
+    if (init_power(s, config) != 0)
+        return fail_boot(b, AGXW_G17_STAGE_ADMIT, AGXW_G17_BOOT_ERR_ARGUMENT,
+                         G14V27_POWER_TABLE_MAGIC);
     s->va_priv = G14V27_IOVA_PRIV_BASE;
     s->va_shared = G14V27_IOVA_SHARED_BASE;
     s->va_shared_ro = G14V27_IOVA_SHARED_RO_BASE;
@@ -2435,7 +2621,7 @@ int agxw_g14_v27_2_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_
     b->g14 = s;
 
     /* 2. Power: ensure PMGR ps_pmp & ps_gfx active with AUTO_ENABLE cleared */
-    b->trace.stage = AGXW_G17_STAGE_POWER;
+    enter_stage(b, AGXW_G17_STAGE_POWER);
     {
         /* Window 2 is mapped to T8103 PMGR (0x23b700000) when available. */
         uint32_t probe = reg32(b, AGXW_G17_WINDOW_GFX1, G14V27_PMGR_PS_GFX_OFF);
@@ -2454,7 +2640,7 @@ int agxw_g14_v27_2_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_
     }
 
     /* 3. Identity: read G13/G14 SGX ID registers dynamically */
-    b->trace.stage = AGXW_G17_STAGE_IDENTITY;
+    enter_stage(b, AGXW_G17_STAGE_IDENTITY);
     {
         const struct agxw_g14v27_chip_spec *chip = s->chip;
         uint32_t id_ver = reg32(b, AGXW_G17_WINDOW_SGX, G14V27_SGX_ID_VERSION);
@@ -2559,7 +2745,7 @@ int agxw_g14_v27_2_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_
         return fail_boot(b, AGXW_G17_STAGE_UAT_PREPARE, AGXW_G17_BOOT_ERR_BUSY, 0u);
 
     /* 4. UAT prepare: 39/40 shadow upper root + lower root + build 27.2 Root graph */
-    b->trace.stage = AGXW_G17_STAGE_UAT_PREPARE;
+    enter_stage(b, AGXW_G17_STAGE_UAT_PREPARE);
     memset(&shadow_upper, 0, sizeof(shadow_upper));
     if (config->uat_ops.allocate_page(config->uat_ops.context, 0u, &shadow_upper) != 0 ||
         shadow_upper.cpu_cookie == 0u || shadow_upper.physical_address == 0u)
@@ -2585,7 +2771,7 @@ int agxw_g14_v27_2_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_
     b->trace.lower_root = config->lower_root.physical_address;
     b->trace.upper_root = config->regions[AGXW_G17_REGION_PAGETABLES].physical;
 
-    b->trace.stage = AGXW_G17_STAGE_GRAPH_BUILD;
+    enter_stage(b, AGXW_G17_STAGE_GRAPH_BUILD);
     st = build_root_graph(b, s);
     if (st != 0)
         return fail_boot(b, AGXW_G17_STAGE_GRAPH_BUILD, st, 0u);
@@ -2607,7 +2793,7 @@ int agxw_g14_v27_2_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_
         b->ops.on_power_state(b->ops.context, 1u);
 
     /* 5. Start GFX ASC CPU */
-    b->trace.stage = AGXW_G17_STAGE_CPU_START_GFX;
+    enter_stage(b, AGXW_G17_STAGE_CPU_START_GFX);
     {
         uint32_t ctl = reg32(b, AGXW_G17_WINDOW_GFX, G14V27_ASC_CPU_CONTROL);
         wreg32(b, AGXW_G17_WINDOW_GFX, G14V27_ASC_CPU_CONTROL, ctl | G14V27_ASC_CPU_RUN);
@@ -2618,7 +2804,7 @@ int agxw_g14_v27_2_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_
     /* 6. RTKit v12 boot (Linux rtkit.c + g14_v27_2.rs order):
      *    HELLO -> EPMAP(last) -> start system EPs -> wait spontaneous IOP PWR ACK ->
      *    send AP PWR ON (0x20) -> wait AP PWR ACK & handoff_seen -> start EP 0x20/0x21. */
-    b->trace.stage = AGXW_G17_STAGE_RTKIT_GFX;
+    enter_stage(b, AGXW_G17_STAGE_RTKIT_GFX);
     t0 = now_ticks(b);
     {
         int sys_eps_started = 0;
@@ -2686,7 +2872,7 @@ int agxw_g14_v27_2_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_
     }
 
     /* Confirm firmware linked PAGETABLES L1[2] -> shared_l2 */
-    b->trace.stage = AGXW_G17_STAGE_CONFIRM_ROOTS;
+    enter_stage(b, AGXW_G17_STAGE_CONFIRM_ROOTS);
     {
         uint64_t pa_mask = agxw_g14v27_pa_mask(s->chip->uat_oas);
         uint64_t l1_2 = ld64(config->regions[AGXW_G17_REGION_PAGETABLES].cpu, 2u * 8u);
@@ -2699,7 +2885,7 @@ int agxw_g14_v27_2_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_
     }
 
     /* 7. Send InitData message on EP_FIRMWARE and wait status + 0x14 == 1 */
-    b->trace.stage = AGXW_G17_STAGE_INITDATA_GFX;
+    enter_stage(b, AGXW_G17_STAGE_INITDATA_GFX);
     b->trace.initdata_root[0] = s->root.va;
     {
         uint64_t init_msg = G14V27_MSG_INIT | (s->root.va & G14V27_INIT_DATA_MASK);
@@ -2723,7 +2909,7 @@ int agxw_g14_v27_2_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_
     }
 
     /* 8. Publish keep-powered idle policy (Action::Idle { enabled: false }) & wait ack */
-    b->trace.stage = AGXW_G17_STAGE_IDLE_POLICY;
+    enter_stage(b, AGXW_G17_STAGE_IDLE_POLICY);
     {
         uint32_t want_next = 0u, want_gen = 0u;
         uint8_t *dstate = s->channels[2u * G14V27_DEVCTL_RING].buf.cpu;
@@ -2767,7 +2953,7 @@ int agxw_g14_v27_2_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_
     }
 
     /* 9. Publish & retire boot compute job (CDM Stream Terminate in ctx 0) */
-    b->trace.stage = AGXW_G17_STAGE_OPENINGS;
+    enter_stage(b, AGXW_G17_STAGE_OPENINGS);
     {
         struct agxw_g14v27_dm_queue *cpq = &s->queues[G14V27_DM_COMPUTE];
         uint8_t *sstate = s->channels[2u * G14V27_SUBMIT_RING_CP].buf.cpu;
@@ -2820,7 +3006,7 @@ int agxw_g14_v27_2_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_
 
     s->boot_ready = 1u;
     b->running = 1u;
-    b->trace.stage = AGXW_G17_STAGE_RUNNING;
+    enter_stage(b, AGXW_G17_STAGE_RUNNING);
     return 0;
 }
 
@@ -3045,14 +3231,27 @@ void agxw_g14_v27_2_boot_dm_cursors(const struct agxw_g17_boot *b, uint32_t dm, 
 
 /* ---- 48-Slot Double-Buffered Command Pool ------------------------------------------ */
 
+/* The buffer of a slot that was published last, and the one its next job is encoded into
+ * (g14_v27_2_abi.rs pool_command, published_buffer, spare_buffer). */
+static uint32_t pool_published(const struct agxw_g14v27_cmd_pool *p, uint32_t slot)
+{
+    return 2u * slot + (((p->published_mask >> slot) & 1u) != 0u ? 1u : 0u);
+}
+
+static uint32_t pool_spare(const struct agxw_g14v27_cmd_pool *p, uint32_t slot)
+{
+    return pool_published(p, slot) ^ 1u;
+}
+
 static int pool_try_retire_slot(struct agxw_g17_boot *b, struct agxw_g14v27_cmd_pool *p,
                                 uint32_t slot)
 {
-    uint32_t expected = ld32(p->tracking.buf.cpu, (size_t)slot * G14V27_TRACKING_STRIDE + 0x0cu);
+    const uint32_t c = pool_published(p, slot);
+    uint32_t expected = ld32(p->tracking.buf.cpu, (size_t)c * G14V27_TRACKING_STRIDE + 0x0cu);
     if (expected == 0u)
         return 0;
-    st32(p->cursors.buf.cpu, (size_t)slot * G14V27_CURSOR_STRIDE, expected);
-    clean_poc(b, (const uint8_t *)p->cursors.buf.cpu + (size_t)slot * G14V27_CURSOR_STRIDE,
+    st32(p->cursors.buf.cpu, (size_t)c * G14V27_CURSOR_STRIDE, expected);
+    clean_poc(b, (const uint8_t *)p->cursors.buf.cpu + (size_t)c * G14V27_CURSOR_STRIDE,
               G14V27_CURSOR_STRIDE);
     barrier(b);
     return 1;
@@ -3075,35 +3274,87 @@ void agxw_g14_v27_2_pool_acknowledge(struct agxw_g17_boot *b)
     }
 }
 
+void agxw_g14_v27_2_pool_forget_unacked(struct agxw_g17_boot *b)
+{
+    struct agxw_g14v27_boot_state *s =
+        (b != NULL) ? (struct agxw_g14v27_boot_state *)b->g14 : NULL;
+    if (s != NULL)
+        s->pool.unacked_mask = 0u;
+}
+
+/* free_slots and pool_admission of g14_v27_2.rs. The firmware unlinks slots only while it runs
+ * work, and only slots whose cursor the host has advanced, so the last free slots must wait until
+ * all others have settled. A caller here cannot wait: a refused job counts as broken. Therefore
+ * the waiting is done by agxw_g14_v27_2_pool_may_add, which holds a further job back while others
+ * run, and by a bounded wait for late records below. Two slots must be left after the job (Linux:
+ * one), as the next job can be a render, which needs two. */
+#define POOL_KEEP 2u
+#define POOL_SETTLE_POLLS 200u /* of 50 us */
+
+static uint32_t pool_free(const struct agxw_g14v27_cmd_pool *p, uint64_t skip, uint32_t count,
+                          uint32_t *out_slots)
+{
+    uint32_t n = 0u, k;
+
+    for (k = 0u; k < G14V27_POOL_SLOTS; k++)
+    {
+        const uint32_t slot = (p->next_slot + k) % G14V27_POOL_SLOTS;
+        if ((skip & (UINT64_C(1) << slot)) != 0u ||
+            ld32(p->tracking.buf.cpu,
+                 (size_t)pool_published(p, slot) * G14V27_TRACKING_STRIDE + 0x94u) != 0u)
+            continue;
+        if (n < count)
+            out_slots[n] = slot;
+        n++;
+    }
+    return n;
+}
+
+int agxw_g14_v27_2_pool_may_add(const struct agxw_g17_boot *b)
+{
+    const struct agxw_g14v27_boot_state *s =
+        (b != NULL) ? (const struct agxw_g14v27_boot_state *)b->g14 : NULL;
+    return s != NULL &&
+           pool_free(&s->pool, s->pool.busy_mask | s->pool.unacked_mask, 0u, NULL) >= 2u + POOL_KEEP;
+}
+
 int agxw_g14_v27_2_pool_alloc_slots(struct agxw_g17_boot *b, uint32_t count, uint32_t out_slots[2])
 {
     struct agxw_g14v27_boot_state *s =
         (b != NULL) ? (struct agxw_g14v27_boot_state *)b->g14 : NULL;
     struct agxw_g14v27_cmd_pool *p;
-    uint32_t found = 0u, k;
+    uint32_t slot, polls;
 
     if (s == NULL || count == 0u || count > 2u || out_slots == NULL)
         return AGXW_G17_BOOT_ERR_ARGUMENT;
     p = &s->pool;
-    agxw_g14_v27_2_pool_acknowledge(b);
-
-    for (k = 0u; k < G14V27_POOL_SLOTS; k++)
+    for (polls = 0u;; polls++)
     {
-        uint32_t slot = (p->next_slot + k) % G14V27_POOL_SLOTS;
-        uint32_t linked;
-        if ((p->busy_mask & (UINT64_C(1) << slot)) != 0u)
-            continue;
-        linked = ld32(p->tracking.buf.cpu, (size_t)slot * G14V27_TRACKING_STRIDE + 0x94u);
-        if (linked != 0u)
+        uint32_t n;
+        agxw_g14_v27_2_pool_acknowledge(b);
+        /* A linked slot can have counted another record since its cursor was advanced. */
+        for (slot = 0u; slot < G14V27_POOL_SLOTS; slot++)
         {
-            (void)pool_try_retire_slot(b, p, slot);
-            p->skipped++;
-            continue;
+            if (((p->busy_mask | p->unacked_mask) & (UINT64_C(1) << slot)) == 0u &&
+                ld32(p->tracking.buf.cpu,
+                     (size_t)pool_published(p, slot) * G14V27_TRACKING_STRIDE + 0x94u) != 0u)
+            {
+                (void)pool_try_retire_slot(b, p, slot);
+                p->skipped++;
+            }
         }
-        out_slots[found++] = slot;
-        if (found == count)
+        n = pool_free(p, p->busy_mask | p->unacked_mask, count, out_slots);
+        if (n >= count + POOL_KEEP || (n >= count && p->unacked_mask == 0u))
             return 0;
+        if (p->unacked_mask == 0u || p->busy_mask != 0u || polls >= POOL_SETTLE_POLLS)
+            break;
+        stall_step(b, 50u); /* the caller holds a lock */
     }
+    /* The records never came: rather the last free slots, then those that only wait for their
+     * record, than a refused job. */
+    if (pool_free(p, p->busy_mask | p->unacked_mask, count, out_slots) >= count ||
+        pool_free(p, p->busy_mask, count, out_slots) >= count)
+        return 0;
     return AGXW_G17_BOOT_ERR_BUSY;
 }
 
@@ -3113,23 +3364,25 @@ void agxw_g14_v27_2_pool_slot_views(struct agxw_g17_boot *b, uint32_t slot, uint
 {
     struct agxw_g14v27_boot_state *s = (struct agxw_g14v27_boot_state *)b->g14;
     struct agxw_g14v27_cmd_pool *p = &s->pool;
-    uint32_t second = ((p->published_mask & (UINT64_C(1) << slot)) == 0u) ? 1u : 0u;
-    uint32_t cidx = 2u * slot + second;
-    uint8_t *tr = (uint8_t *)p->tracking.buf.cpu + (size_t)slot * G14V27_TRACKING_STRIDE;
-    uint8_t *ts = (uint8_t *)p->stamps.buf.cpu + (size_t)slot * G14V27_STAMP_STRIDE;
+    const uint32_t c = pool_spare(p, slot);
+    uint8_t *cursor = (uint8_t *)p->cursors.buf.cpu + (size_t)c * G14V27_CURSOR_STRIDE;
+    uint8_t *tr = (uint8_t *)p->tracking.buf.cpu + (size_t)c * G14V27_TRACKING_STRIDE;
+    uint8_t *ts = (uint8_t *)p->stamps.buf.cpu + (size_t)c * G14V27_STAMP_STRIDE;
 
-    /* Clear tracking payload (+8..+0x100, preserving cursor ptr at +0) and timestamps */
+    /* Clear cursor, tracking payload (+8..+0x100, preserving cursor ptr at +0) and timestamps */
+    memset(cursor, 0, G14V27_CURSOR_STRIDE);
+    clean_poc(b, cursor, G14V27_CURSOR_STRIDE);
     memset(tr + 8u, 0, G14V27_TRACKING_STRIDE - 8u);
     clean_poc(b, tr, G14V27_TRACKING_STRIDE);
     memset(ts, 0, G14V27_STAMP_STRIDE);
     clean_poc(b, ts, G14V27_STAMP_STRIDE);
 
-    *cmd_cpu = (uint8_t *)p->commands.buf.cpu + (size_t)cidx * G14V27_CMD_STRIDE;
-    *cmd_va = p->commands.va + (uint64_t)cidx * G14V27_CMD_STRIDE;
-    *stream_cpu = (uint8_t *)p->streams.buf.cpu + (size_t)slot * G14V27_STREAM_STRIDE;
-    *stream_va = p->streams.va + (uint64_t)slot * G14V27_STREAM_STRIDE;
-    *tracking_va = p->tracking.va + (uint64_t)slot * G14V27_TRACKING_STRIDE;
-    *ts_va = p->stamps.va + (uint64_t)slot * G14V27_STAMP_STRIDE;
+    *cmd_cpu = (uint8_t *)p->commands.buf.cpu + (size_t)c * G14V27_CMD_STRIDE;
+    *cmd_va = p->commands.va + (uint64_t)c * G14V27_CMD_STRIDE;
+    *stream_cpu = (uint8_t *)p->streams.buf.cpu + (size_t)c * G14V27_STREAM_STRIDE;
+    *stream_va = p->streams.va + (uint64_t)c * G14V27_STREAM_STRIDE;
+    *tracking_va = p->tracking.va + (uint64_t)c * G14V27_TRACKING_STRIDE;
+    *ts_va = p->stamps.va + (uint64_t)c * G14V27_STAMP_STRIDE;
     memset(*cmd_cpu, 0, G14V27_CMD_STRIDE);
     memset(*stream_cpu, 0, G14V27_STREAM_STRIDE);
 }
@@ -3138,11 +3391,10 @@ void agxw_g14_v27_2_pool_flush_slot(struct agxw_g17_boot *b, uint32_t slot)
 {
     struct agxw_g14v27_boot_state *s = (struct agxw_g14v27_boot_state *)b->g14;
     struct agxw_g14v27_cmd_pool *p = &s->pool;
-    uint32_t second = ((p->published_mask & (UINT64_C(1) << slot)) == 0u) ? 1u : 0u;
-    uint32_t cidx = 2u * slot + second;
-    clean_poc(b, (const uint8_t *)p->streams.buf.cpu + (size_t)slot * G14V27_STREAM_STRIDE,
+    const uint32_t c = pool_spare(p, slot);
+    clean_poc(b, (const uint8_t *)p->streams.buf.cpu + (size_t)c * G14V27_STREAM_STRIDE,
               G14V27_STREAM_STRIDE);
-    clean_poc(b, (const uint8_t *)p->commands.buf.cpu + (size_t)cidx * G14V27_CMD_STRIDE,
+    clean_poc(b, (const uint8_t *)p->commands.buf.cpu + (size_t)c * G14V27_CMD_STRIDE,
               G14V27_CMD_STRIDE);
     barrier(b);
 }
@@ -3153,6 +3405,7 @@ void agxw_g14_v27_2_pool_mark_published(struct agxw_g17_boot *b, uint32_t slot)
     if (slot < G14V27_POOL_SLOTS)
     {
         s->pool.published_mask ^= (UINT64_C(1) << slot);
+        s->pool.used_mask |= (UINT64_C(1) << slot);
         s->pool.busy_mask |= (UINT64_C(1) << slot);
         s->pool.unacked_mask &= ~(UINT64_C(1) << slot);
         s->pool.next_slot = (slot + 1u) % G14V27_POOL_SLOTS;
@@ -3181,9 +3434,11 @@ void agxw_g14_v27_2_pool_read_ts(const struct agxw_g17_boot *b, uint32_t slot, u
         return;
     }
     if (start_out)
-        *start_out = ld64(s->pool.stamps.buf.cpu, (size_t)slot * G14V27_STAMP_STRIDE);
+        *start_out = ld64(s->pool.stamps.buf.cpu,
+                          (size_t)pool_published(&s->pool, slot) * G14V27_STAMP_STRIDE);
     if (end_out)
-        *end_out = ld64(s->pool.stamps.buf.cpu, (size_t)slot * G14V27_STAMP_STRIDE + 8u);
+        *end_out = ld64(s->pool.stamps.buf.cpu,
+                        (size_t)pool_published(&s->pool, slot) * G14V27_STAMP_STRIDE + 8u);
 }
 
 /* ---- TTBAT Context Management ------------------------------------------------------ */
@@ -3229,6 +3484,8 @@ static int write_context_locked(struct agxw_g17_boot *b, uint32_t ctx, uint64_t 
     st64(ttbs, off + 8u, ttb1);
     clean_poc(b, ttbs + off, 16u);
     barrier(b);
+    if (b->g14 != NULL)
+        ((struct agxw_g14v27_boot_state *)b->g14)->context_writes++;
     if (use_lock)
         handoff_unlock(b);
     hw_tlbi_asid(b, ctx);
@@ -3299,6 +3556,63 @@ uint64_t agxw_g14_v27_2_boot_fault_va(const struct agxw_g17_boot *b)
     const struct agxw_g14v27_boot_state *s =
         (b != NULL) ? (const struct agxw_g14v27_boot_state *)b->g14 : NULL;
     return (s != NULL && (s->fault_info_reg & 1u) != 0u) ? s->fault_addr : 0u;
+}
+
+void agxw_g14_v27_2_boot_fault_evidence(const struct agxw_g17_boot *b,
+                                        struct agxw_g14v27_fault_evidence *out)
+{
+    const struct agxw_g14v27_boot_state *s =
+        (b != NULL) ? (const struct agxw_g14v27_boot_state *)b->g14 : NULL;
+    if (out == NULL)
+        return;
+    memset(out, 0, sizeof(*out));
+    if (s == NULL)
+        return;
+    out->fault_info = s->fault_info_reg;
+    out->fault_addr = agxw_g14_v27_2_boot_fault_va(b);
+    out->fender_state = s->fender_state;
+    out->captured = s->has_fault_snapshot;
+    out->error_events = s->error_events;
+    memcpy(out->event_words, s->last_error_words, sizeof(out->event_words));
+}
+
+void agxw_g14_v27_2_boot_engine_ids(const struct agxw_g17_boot *b, uint32_t out[10])
+{
+    const struct agxw_g14v27_boot_state *s =
+        (b != NULL) ? (const struct agxw_g14v27_boot_state *)b->g14 : NULL;
+
+    memset(out, 0, 10u * sizeof(out[0]));
+    if (s == NULL || s->chip == NULL)
+        return;
+    out[0] = b->trace.id_version;
+    out[1] = b->trace.id_counts_1;
+    out[2] = s->id_unk18;
+    out[3] = s->id_clusters;
+    out[4] = s->core_mask_0;
+    out[5] = s->core_mask_1;
+    out[6] = s->core_mask_2;
+    if (s->chip->hw_family == 4u)
+        g14v27_g13_kick_masks(s->id_unk18, s->id_clusters, &out[7]);
+}
+
+void agxw_g14_v27_2_boot_handoff_evidence(const struct agxw_g17_boot *b,
+                                          struct agxw_g14v27_handoff_evidence *out)
+{
+    const struct agxw_g14v27_boot_state *s =
+        (b != NULL) ? (const struct agxw_g14v27_boot_state *)b->g14 : NULL;
+    const uint8_t *h;
+    if (out == NULL)
+        return;
+    memset(out, 0, sizeof(*out));
+    if (s == NULL || b->config.regions[AGXW_G17_REGION_HANDOFF].cpu == NULL)
+        return;
+    h = b->config.regions[AGXW_G17_REGION_HANDOFF].cpu;
+    out->locks = ld32(h, G14V27_HANDOFF_LOCK_AP_OFF) & 0xffffu;
+    out->turn = ld32(h, G14V27_HANDOFF_TURN_OFF);
+    out->cur_slot = ld32(h, G14V27_HANDOFF_CUR_SLOT_OFF);
+    out->contended = s->handoff_contended;
+    out->step_backs = s->handoff_step_backs;
+    out->timeouts = s->handoff_timeouts;
 }
 
 void agxw_g14_v27_2_boot_clear_fault_capture(struct agxw_g17_boot *b)
@@ -3649,6 +3963,8 @@ int agxw_g14_v27_2_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
     return 0;
 }
 
+/* Linux e4f5a140 g14_v27_2_abi.rs PERF_WORDS and v27_2.rs fresh_word: state and target count in
+ * hundredths of a step (600 is step 6). A state outside the table is given as it is, with 0 MHz. */
 int agxw_g14_v27_2_boot_read_perf(const struct agxw_g17_boot *b, struct agxw_g17_perf_snapshot *out)
 {
     const struct agxw_g14v27_boot_state *s =
@@ -3661,17 +3977,19 @@ int agxw_g14_v27_2_boot_read_perf(const struct agxw_g17_boot *b, struct agxw_g17
     if (b == NULL || s == NULL || !b->running || b->faulted || s->controller.buf.cpu == NULL)
         return AGXW_G17_BOOT_ERR_STATE;
 
-    ps = ld32(s->controller.buf.cpu, G14V27_CTRL_STATE_OFF);
+    /* Write-combined here (AgxwG17GraphAllocate), so a read is from memory: no invalidate as in Linux. */
+    if (b->ops.barrier != NULL)
+        b->ops.barrier(b->ops.context);
+    out->state_raw = ld32(s->controller.buf.cpu, G14V27_CTRL_STATE_OFF);
+    ps = out->state_raw / 100u;
     tgt = ld32(s->controller.buf.cpu, G14V27_CTRL_TARGET_OFF);
-    if (ps >= G14V27_T8103_OPP_COUNT)
-        ps = G14V27_T8103_BASE_PSTATE;
     out->actual_pstate = ps;
-    out->tgt_pstate = tgt;
+    out->tgt_pstate = tgt / 100u;
     out->max_pstate = G14V27_T8103_MAX_PSTATE;
-    out->freq_mhz = g14v27_t8103_freq_mhz[ps];
+    out->freq_mhz = ps < G14V27_T8103_OPP_COUNT ? s->pwr.freq_mhz[ps] : 0u;
     out->max_freq_mhz = (s->chip != NULL) ? s->chip->max_freq_mhz : G14V27_T8103_MAX_FREQ_MHZ;
-    out->voltage_mv = g14v27_t8103_volt_mv[ps];
-    out->max_voltage_mv = g14v27_t8103_volt_mv[G14V27_T8103_MAX_PSTATE];
+    out->voltage_mv = ps < G14V27_T8103_OPP_COUNT ? s->pwr.core_mv[0][ps] : 0u;
+    out->max_voltage_mv = s->pwr.core_mv[0][G14V27_T8103_MAX_PSTATE];
     out->gpu_power_mw = ld32(s->controller.buf.cpu, G14V27_CTRL_POWER_MW_OFF);
     out->temp_c_raw = ld32(s->controller.buf.cpu, G14V27_CTRL_TEMP_C_OFF);
     out->effort = b->current_effort;

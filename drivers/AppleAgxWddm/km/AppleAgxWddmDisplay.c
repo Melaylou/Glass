@@ -30,6 +30,40 @@
 #include "AppleDisplayDirectSessionPlatform.h"
 #include "AppleDcpIomfbV26Core.h"
 #include "agxw_vsync_schedule.h"
+#include "agxw_frame_times.h"
+#include "agxw_draw_record.h"
+
+/* When frames were asked for, sent and shown (AgxwFrameTimes in the driver key). */
+static struct agxw_frame_recorder g_AgxwFrameRecorder;
+
+const VOID *AgxwDisplayFrameTimes(ULONG *Bytes)
+{
+    if (g_AgxwFrameRecorder.times.magic != AGXW_FRAME_TIMES_MAGIC)
+        return NULL;
+    *Bytes = (ULONG)sizeof(g_AgxwFrameRecorder.times);
+    return &g_AgxwFrameRecorder.times;
+}
+
+/* Drawing into a picture already asked for, and the GPU speed (AgxwDrawRecord in the driver key). */
+static struct agxw_draw_record g_AgxwDrawRecord;
+static PVOID volatile g_AgxwLastAsked; /* compared only, never followed */
+
+struct agxw_draw_record *AgxwDisplayDrawRecord(VOID)
+{
+    return &g_AgxwDrawRecord;
+}
+
+VOID AgxwDisplayNotePrimaryDraw(const VOID *Allocation)
+{
+    agxw_draw_note_primary(&g_AgxwDrawRecord,
+                           Allocation == InterlockedCompareExchangePointer(&g_AgxwLastAsked, NULL, NULL));
+}
+C_ASSERT(sizeof(struct agxw_draw_record) == 152u && /* tools: draw-record.py */
+         FIELD_OFFSET(struct agxw_draw_record, fragment_ticks) == 80u);
+C_ASSERT(sizeof(struct agxw_frame_time) == 16u && /* tools: frame-times.py */
+         sizeof(struct agxw_frame_bucket) == 20u &&
+         FIELD_OFFSET(struct agxw_frame_times, buckets) == 56u &&
+         sizeof(struct agxw_frame_times) < 16344u);
 #endif
 
 #define AGXW_ARM64_CNTPCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 1)
@@ -4140,6 +4174,18 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
             (VOID)InterlockedExchange64(
                 &Adapter->PresentArmRetireQpc, drainQpc);
             {
+                const LONG period100ns = InterlockedCompareExchange(
+                    &Adapter->DisplayVsyncPeriod100ns, 0, 0);
+                LARGE_INTEGER walltime;
+
+                KeQuerySystemTime(&walltime);
+                agxw_frame_shown(&g_AgxwFrameRecorder,
+                                 Adapter->DisplayPendingPresent.Generation,
+                                 (uint64_t)drainQpc, (uint64_t)AgxwVsyncQpcFrequency(),
+                                 period100ns > 0 ? (uint32_t)period100ns / 10u : 0u,
+                                 (uint64_t)walltime.QuadPart);
+            }
+            {
                 BOOLEAN mpo3Notified = AgxwDisplayPublishLatchedMpoState(
                     Adapter, &Adapter->DisplayPendingMpoState);
                 AgxwDisplayTriggerHardwareVsync(Adapter, mpo3Notified);
@@ -5415,6 +5461,8 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
                         &adapter->PresentStageMapCount,
                         &adapter->PresentStageMapMaxTicks,
                         dequeueQpc, present_start.QuadPart);
+                    agxw_frame_sent(&g_AgxwFrameRecorder, generation,
+                                    (uint64_t)present_start.QuadPart);
                     AgxwDisplaySurfaceSetActive(
                         adapter,
                         (mpo_state.Kind != AGXW_DISPLAY_MPO_NONE &&
@@ -7153,6 +7201,9 @@ static NTSTATUS AgxwSetVidPnSourceAddressInternal(
         adapter, AGXW_SCANOUT_EVENT_QUEUED, (ULONG64)generation,
         view.Allocation, Args->PrimaryAddress, 0u,
         AGXW_DISPLAY_REFERENCE_APERTURE);
+    (VOID)InterlockedExchangePointer(&g_AgxwLastAsked, view.Allocation);
+    agxw_frame_asked(&g_AgxwFrameRecorder, (uint64_t)generation,
+                     (uint64_t)KeQueryPerformanceCounter(NULL).QuadPart);
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&slot->Ready, 1);
     {

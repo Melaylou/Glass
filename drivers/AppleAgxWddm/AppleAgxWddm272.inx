@@ -1,0 +1,107 @@
+; SPDX-License-Identifier: MIT
+;
+; Dedicated 27.2 unified GPU+Display INF for MacBook Pro 16" (M1 Max, T6001, j316c).
+;
+; Coexistence contract (F1, F2, F6):
+; - Matches ONLY ACPI\AURA6001 (never ACPI\NTAS0024), so the 13.5 stub keeps
+;   its installed .35 AppleAgxWddm driver and service untouched.
+; - Uses its own service name (AppleAgxWddm272) and binary (AppleAgxWddm272.sys),
+;   so 13.5's AppleAgxWddm service and ServiceBinary are untouched.
+; - Registers Vulkan ONLY on the per-devnode VulkanDriverName value (omits the
+;   machine-wide HKLM\SOFTWARE\Khronos\Vulkan\Drivers fallback), so 13.5 boots
+;   never load the 27.2 ICD.
+; - Ships UNARMED (no AgxwUnifiedArm, no Parameters\DcpSessionArm, no persist):
+;   installing the INF never consumes an arm or takes the panel live during
+;   pnputil. Arm explicitly before restart with arm-j316c-272.ps1 (H1, H2).
+; - Lists only the 6 UMD files actually loaded by UserModeDriverName and
+;   VulkanDriverName (omitting unbuilt AuroraD3D12_arm64.dll / AuroraD3D12_ec.dll).
+; - 60 Hz SDR by default (J316cEnable120Hz and J316cEnableHdr omitted).
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderString%
+DriverVer   = 12/22/2026,0.1.960.12
+CatalogFile = AppleAgxWddm272.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir       = 13
+AppleAgxWddm272_UMD  = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleAgxWddm272.sys      = 1,,
+AuroraD3D11Triton.dll    = 1,,
+AuroraD3D12.dll          = 1,,
+dxvk_d3d11.dll           = 1,,
+dxvk_dxgi.dll            = 1,,
+vulkan_asahi.dll         = 1,,
+asahi_d3dkmt_icd.json    = 1,,
+
+[Manufacturer]
+%StdMfg% = Standard,NTARM64.10.0...26100
+
+[Standard.NTARM64.10.0...26100]
+%AppleAgxWddm272.T6001DeviceDesc% = AppleAgxWddm272_T6001_Device, ACPI\AURA6001
+
+[AppleAgxWddm272_T6001_Device.NT]
+FeatureScore = D6
+CopyFiles    = AppleAgxWddm272_Driver, AppleAgxWddm272_UMD
+AddReg       = AppleAgxWddm272_T6001_Settings, AppleAgxWddm272_RtcUtc
+
+[AppleAgxWddm272_T6001_Device.NT.Services]
+AddService = AppleAgxWddm272, 0x00000002, AppleAgxWddm272_Service_Inst
+
+[AppleAgxWddm272_T6001_Device.NT.HW]
+AddReg = AppleAgxWddm272_Security_AddReg
+
+[AppleAgxWddm272_Driver]
+AppleAgxWddm272.sys
+
+[AppleAgxWddm272_UMD]
+AuroraD3D11Triton.dll,,,0
+AuroraD3D12.dll,,,0
+dxvk_d3d11.dll,,,0
+dxvk_dxgi.dll,,,0
+vulkan_asahi.dll,,,0
+asahi_d3dkmt_icd.json,,,0
+
+[AppleAgxWddm272_Service_Inst]
+DisplayName   = %AppleAgxWddm272.SVCDESC%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START -- never boot-critical
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\AppleAgxWddm272.sys
+
+[AppleAgxWddm272_Security_AddReg]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;AC)"
+
+[AppleAgxWddm272_T6001_Settings]
+HKR,, AgxwStartMode, %REG_DWORD%, 2
+HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 9
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
+HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
+HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
+HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M1 Max G13C (27.2)"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M1 Max G13C"
+HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
+HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
+
+[AppleAgxWddm272_RtcUtc]
+HKLM,"SYSTEM\CurrentControlSet\Control\TimeZoneInformation","RealTimeIsUniversal",%REG_DWORD%,1
+
+[Strings]
+ProviderString                  = "Aurora Silicon"
+StdMfg                          = "Aurora Silicon"
+DiskName                        = "Aurora Silicon AGX WDDM 27.2 Installation Disk"
+AppleAgxWddm272.T6001DeviceDesc = "Apple M1 Max G13C (27.2 Unified)"
+AppleAgxWddm272.SVCDESC         = "Apple AGX/DCP 27.2 Unified WDDM Miniport"
+
+REG_MULTI_SZ = 0x00010000
+REG_DWORD    = 0x00010001
+REG_SZ       = 0x00000000

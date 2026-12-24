@@ -478,6 +478,11 @@ VOID AgxwLoadTunables(PAGXW_ADAPTER Adapter)
                                  L"AgxwDirectFlushPolicy", &value);
     (VOID)InterlockedExchange(&Adapter->TunableDirectFlushPolicy,
                               (LONG)value);
+    /* Off: it found no page in 441 of 441 jobs, and Linux does nothing like it. */
+    value = 0;
+    (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                 L"AgxwComputeClean", &value);
+    (VOID)InterlockedExchange(&Adapter->TunableComputeClean, (LONG)value);
     value = 0;
     (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
                                  L"AgxwMpoAllowFlip", &value);

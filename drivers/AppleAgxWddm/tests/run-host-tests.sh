@@ -124,8 +124,8 @@ LEGACY_PARITY_NOT_RUN="legacy J414s backing-pool parity: not run, not part of th
 # What a complete run is. A run that does less is a failure, not a pass. The
 # legacy J414s backing-pool parity suite is one more plain suite, counted only
 # when --m1n1-git asks for it (below, after the arguments).
-EXPECTED_PLAIN=37
-EXPECTED_SANITIZE=36
+EXPECTED_PLAIN=38
+EXPECTED_SANITIZE=37
 EXPECTED_SAFETY=2
 
 script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -824,6 +824,16 @@ build_and_run agxw-agx3-boot-regionc \
     "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
     "$root/tests/AgxwAgx3BootRegionCTests.c"
 
+build_and_run agxw-272-arm-contract \
+    -I "$root/core" \
+    -I "$root/../../umd/compat" \
+    "-DAGXW272_INX_PATH=\"$root/AppleAgxWddm272.inx\"" \
+    "-DAGXW272_PS1_PATH=\"$root/arm-j316c-272.ps1\"" \
+    "$root/core/agxw_unified_admission.c" \
+    "$root/core/agxw_unified_noprod.c" \
+    "$root/../../umd/compat/tritonFdGate.c" \
+    "$root/tests/AppleAgxWddm272ArmContractTest.c"
+
 # Kernel-API safety gate. Self-tests first: a guard nobody has seen fail is not
 # a guard. Then scans our own sources for the legacy pool family, plain
 # MmMapIoSpace (which maps EXECUTABLE on ARM64), and MmMapIoSpaceEx without
@@ -1132,6 +1142,16 @@ if command -v clang >/dev/null 2>&1; then
         "$root/core/agxw_kernel_uat.c" \
         "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
         "$root/tests/AgxwAgx3BootRegionCTests.c"
+
+    sanitize_and_run agxw-272-arm-contract \
+        -I "$root/core" \
+        -I "$root/../../umd/compat" \
+        "-DAGXW272_INX_PATH=\"$root/AppleAgxWddm272.inx\"" \
+        "-DAGXW272_PS1_PATH=\"$root/arm-j316c-272.ps1\"" \
+        "$root/core/agxw_unified_admission.c" \
+        "$root/core/agxw_unified_noprod.c" \
+        "$root/../../umd/compat/tritonFdGate.c" \
+        "$root/tests/AppleAgxWddm272ArmContractTest.c"
 else
     echo "FAIL: clang is not on PATH; the $EXPECTED_SANITIZE ASan/UBSan runs cannot run" >&2
 fi

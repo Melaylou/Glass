@@ -1,0 +1,46 @@
+From: Aurora Silicon
+Subject: [PATCH] umd: log DxvkError at the private ABI entry points
+
+DxvkError does not derive from std::exception, so the catch (...) blocks
+added by 0017 turned every DXVK instance/adapter/device failure in the
+Aurora private ABI into a silent E_FAIL. Log its message (and a line for
+unknown exceptions) before returning E_FAIL. Return values are unchanged.
+---
+diff --git a/src/d3d11/d3d11_main.cpp b/src/d3d11/d3d11_main.cpp
+index 246e4aa..391a1a0 100644
+--- a/src/d3d11/d3d11_main.cpp
++++ b/src/d3d11/d3d11_main.cpp
+@@ -261,10 +261,14 @@ extern "C" {
+         hr = D3D11InternalCreateDeviceAndSwapChain(nullptr, DriverType, nullptr,
+           Flags, pFeatureLevels, FeatureLevels, SDKVersion, nullptr, nullptr,
+           ppDevice, pFeatureLevel, ppImmediateContext, completionEvent, &accepted);
++    } catch (const DxvkError& e) {
++      Logger::err(e.message());
++      hr = E_FAIL;
+     } catch (const std::exception& e) {
+       Logger::err(e.what());
+       hr = E_FAIL;
+     } catch (...) {
++      Logger::err("AuroraD3D11CreateDeviceV1: unknown exception");
+       hr = E_FAIL;
+     }
+     // If ownership was not accepted, no backend resources were started.
+diff --git a/src/dxgi/dxgi_main.cpp b/src/dxgi/dxgi_main.cpp
+index 66ff960..dd329f8 100644
+--- a/src/dxgi/dxgi_main.cpp
++++ b/src/dxgi/dxgi_main.cpp
+@@ -46,10 +46,14 @@ extern "C" {
+     try {
+       dxvk::Com<dxvk::DxgiFactory> factory = new dxvk::DxgiFactory(0, completion);
+       return factory->QueryInterface(riid, ppFactory);
++    } catch (const dxvk::DxvkError& e) {
++      dxvk::Logger::err(e.message());
++      return E_FAIL;
+     } catch (const std::exception& e) {
+       dxvk::Logger::err(e.what());
+       return E_FAIL;
+     } catch (...) {
++      dxvk::Logger::err("AuroraCreateDXGIFactoryForDeviceV1: unknown exception");
+       return E_FAIL;
+     }
+   }

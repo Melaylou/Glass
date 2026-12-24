@@ -3278,6 +3278,9 @@ typedef struct _AGXW_ADAPTER {
      * the whole-device advisory read set and nothing else. Never flip the
      * default on reasoning alone -- only on a measured boot. */
     volatile LONG TunableDirectFlushPolicy;
+    /* AgxwComputeClean, 27.2 path on G13/G14: 1 cleans the process's write-back
+     * pages from the CPU cache before each compute job, 0 (default) does not. */
+    volatile LONG TunableComputeClean;
 
     /* --- v107 batched direct-page cache maintenance window ----------------
      * The declared read set is the whole live BO table, so an idle-desktop
@@ -5388,6 +5391,11 @@ static __forceinline BOOLEAN AgxwIsJ804UnifiedOwner(const AGXW_ADAPTER *Adapter)
     return AgxwIsUnifiedOwner(Adapter) &&
            Adapter->HardwareProfile->id == AGXW_PROFILE_J804;
 }
+static __forceinline BOOLEAN AgxwIsT6001UnifiedOwner(const AGXW_ADAPTER *Adapter)
+{
+    return AgxwIsUnifiedOwner(Adapter) &&
+           Adapter->HardwareProfile->id == AGXW_PROFILE_T6001;
+}
 static __forceinline BOOLEAN AgxwIsSingleAscUnifiedOwner(const AGXW_ADAPTER *Adapter)
 {
     return AgxwIsUnifiedOwner(Adapter) &&
@@ -6116,6 +6124,19 @@ NTSTATUS AgxwCaptureAllocationShadowSourceForDiagnosticsLocked(
     _Out_writes_bytes_(ByteCount) PVOID ShadowBytes,
     _In_ SIZE_T ByteCount,
     _Out_ uint64_t *SourcePhysicalAddress);
+/* What kind of page the GPU reads at PhysicalAddress. Changes nothing. */
+#define AGXW_PAGE_LOOKED 0x8000u
+#define AGXW_PAGE_SHADOW 0x0001u
+#define AGXW_PAGE_COMPARED 0x0002u       /* with the Windows source pages */
+#define AGXW_PAGE_SAME 0x0004u           /* the bytes compared are equal */
+#define AGXW_PAGE_GPU_WRITTEN 0x0008u    /* the shadow may be newer than its source */
+#define AGXW_PAGE_CPU_AUTHORITY 0x0010u
+#define AGXW_PAGE_SHADOW_IS_ORIGINAL 0x0020u
+#define AGXW_PAGE_EXPLICIT_SYNC 0x0040u  /* copied only when user mode lists it */
+#define AGXW_PAGE_READS_DIFFER 0x0080u   /* general read and shadow mapping disagree */
+#define AGXW_PAGE_COMPARE_FAILED 0x0100u
+_IRQL_requires_(PASSIVE_LEVEL)
+ULONG AgxwDescribeShadowPageLocked(_In_ PAGXW_ADAPTER Adapter, _In_ uint64_t PhysicalAddress);
 /* A run of direct (non-shadow) pages staged for one cache-maintenance call.
  *
  * Usable goes FALSE when the adapter has no batch window or a mapping was
@@ -6140,6 +6161,9 @@ typedef struct _AGXW_DIRECT_FLUSH_RUN {
     BOOLEAN WcCertificatePublished;
     BOOLEAN WcCertificatePublishFailed;
     UCHAR Accounting;
+    /* Clean by address (dc cvac) instead of KeFlushIoBuffers, which interrupts
+     * every CPU and may do nothing where Windows takes DMA for coherent. */
+    BOOLEAN CleanByAddress;
 } AGXW_DIRECT_FLUSH_RUN, *PAGXW_DIRECT_FLUSH_RUN;
 
 typedef struct _AGXW_DIRECT_RANGE_PUBLICATION {
@@ -6444,6 +6468,11 @@ VOID AgxwStandardBackingClearRevokedLocked(PAGXW_ADAPTER Adapter, HANDLE Allocat
 VOID AgxwDisplayRevokeApertureRangeLocked(PAGXW_ADAPTER Adapter, SIZE_T FirstPage, SIZE_T Pages);
 VOID AgxwDisplayRequestApertureRemoval(PAGXW_ADAPTER Adapter);
 LONG AgxwDisplayApertureRemovalState(PAGXW_ADAPTER Adapter);
+/* The frame time record (struct agxw_frame_times), NULL before the first frame. */
+const VOID *AgxwDisplayFrameTimes(ULONG *Bytes);
+/* A submission that draws into a picture for the panel (allocation as Windows' flip names it). */
+VOID AgxwDisplayNotePrimaryDraw(const VOID *Allocation);
+struct agxw_draw_record *AgxwDisplayDrawRecord(VOID);
 VOID AgxwDisplayWaitApertureRemoval(PAGXW_ADAPTER Adapter, LONGLONG Timeout100ns);
 VOID AgxwDisplayEndApertureRevokeLocked(PAGXW_ADAPTER Adapter);
 VOID AgxwDisplayRevokeAllocationLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
@@ -7334,6 +7363,18 @@ NTSTATUS AgxwDirectBindingClassifyLocked(
     _Inout_ PAGXW_ADAPTER Adapter, uint32_t VmId,
     uint64_t GpuVa, uint64_t PhysicalAddress,
     _Out_ enum agxw_direct_cache_class *CacheClass);
+typedef struct _AGXW_WRITEBACK_CLEAN {
+    ULONG Pages;     /* 16 KiB pages cleaned */
+    ULONG Refused;   /* entries that did not pass the second check, left alone */
+    ULONG Us;
+    LONG Status;     /* first error; the rest was still tried */
+    BOOLEAN Partial; /* stopped at the time limit */
+} AGXW_WRITEBACK_CLEAN;
+/* PASSIVE_LEVEL, DeviceLock held. Cleans every direct write-back page of the
+ * VM's process to memory. Write-combined pages are never touched. */
+VOID AgxwDirectBindingCleanWritebackLocked(
+    _Inout_ PAGXW_ADAPTER Adapter, uint32_t VmId, ULONG LimitUs,
+    _Out_ AGXW_WRITEBACK_CLEAN *Out);
 NTSTATUS AgxwDirectBindingResolveAllocationLocked(
     _Inout_ PAGXW_ADAPTER Adapter, _In_ HANDLE ProcessHandle,
     _In_ HANDLE AllocationHandle, uint64_t GpuVa,
@@ -7500,6 +7541,28 @@ BOOLEAN AgxwCompletionDrainRefusedFences(_Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     BOOLEAN RetainPagingTerminals);
+/* The 27.2 reset: the scheduler requests from before it end with it.
+ * PASSIVE_LEVEL, DeviceLock NOT held. Begin takes the preempt drain, closes
+ * admission and waits for submits under way; after the reset has dropped its
+ * jobs, End discards what was held, empties the request queue, reopens
+ * admission and gives the drain back. End must follow every Begin. */
+typedef struct _AGXW_RESET_REQUESTS {
+    BOOLEAN DrainOwned;
+    ULONG DrainBusy;      /* the worker kept the drain for a second */
+    ULONG SubmitsBusy;    /* submits were still under way after a second */
+    ULONG StateBefore;    /* AGXW_PREEMPT_TRANSACTION_* */
+    ULONG Requests;       /* waiting preempt requests dropped */
+    ULONG Held;           /* held submits dropped */
+    ULONG Dependent;      /* submits waiting for a dependency dropped */
+    ULONG Left;           /* of the last two, still there at the end */
+    ULONG LastRequest;    /* fence of the newest request */
+    ULONG Completed;      /* newest fence reported to Windows, at End */
+    ULONG Newest;         /* newest fence submitted by Windows, at End */
+} AGXW_RESET_REQUESTS;
+VOID AgxwCompletionResetRequestsBegin(
+    _Inout_ PAGXW_ADAPTER Adapter, _Out_ AGXW_RESET_REQUESTS *Reset);
+VOID AgxwCompletionResetRequestsEnd(
+    _Inout_ PAGXW_ADAPTER Adapter, _Inout_ AGXW_RESET_REQUESTS *Reset);
 NTSTATUS AgxwCompletionDiscardEventTailAfterFirmwareHaltLocked(
     _Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwCompletionDrainApplicationRing(

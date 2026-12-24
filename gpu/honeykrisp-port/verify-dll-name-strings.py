@@ -59,6 +59,35 @@ APPROVED = {
         "Win32 WSI DXGI adapter LUID path (PR #2108)",
     ("utf16", "advapi32.dll"):
         "llvm-mingw 20261202 libc++/runtime SystemFunction036/registry lookup",
+    ("ascii", "dxvk_d3d11.dll"):
+        "src/vulkan/wsi/wsi_common_win32.cpp:816 GetModuleHandleA presence "
+        "check (no LoadLibrary) to detect DXVK vs native AuroraD3D11 shared "
+        "texture layout",
+    ("ascii", "AuroraD3D11Triton_arm64.dll"):
+        "src/vulkan/wsi/wsi_common_win32.cpp:818 GetModuleHandleA presence "
+        "check (no LoadLibrary) for AuroraD3D11IsLinearShared export",
+    ("ascii", "AuroraD3D11Triton_ec.dll"):
+        "src/vulkan/wsi/wsi_common_win32.cpp:819 GetModuleHandleA presence "
+        "check (no LoadLibrary) for AuroraD3D11IsLinearShared export",
+    ("ascii", "AuroraD3D11Triton_x86.dll"):
+        "src/vulkan/wsi/wsi_common_win32.cpp:820 GetModuleHandleA presence "
+        "check (no LoadLibrary) for AuroraD3D11IsLinearShared export",
+    ("ascii", "AuroraD3D11_arm64.dll"):
+        "src/vulkan/wsi/wsi_common_win32.cpp:822,843 GetModuleHandleA presence "
+        "check (no LoadLibrary) for AuroraD3D11IsLinearShared / linear shared "
+        "texture detection",
+    ("ascii", "AuroraD3D11_ec.dll"):
+        "src/vulkan/wsi/wsi_common_win32.cpp:823,844 GetModuleHandleA presence "
+        "check (no LoadLibrary) for AuroraD3D11IsLinearShared / linear shared "
+        "texture detection",
+    ("ascii", "AuroraD3D11_x86.dll"):
+        "src/vulkan/wsi/wsi_common_win32.cpp:824,845 GetModuleHandleA presence "
+        "check (no LoadLibrary) for AuroraD3D11IsLinearShared / linear shared "
+        "texture detection",
+    ("ascii", "AuroraD3D11.dll"):
+        "src/vulkan/wsi/wsi_common_win32.cpp:825,842 GetModuleHandleA presence "
+        "check (no LoadLibrary) for AuroraD3D11IsLinearShared / linear shared "
+        "texture detection",
 }
 
 NAME = rb"[A-Za-z0-9_.%:\\/\-]"

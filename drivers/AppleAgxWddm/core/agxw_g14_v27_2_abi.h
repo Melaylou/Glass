@@ -285,7 +285,7 @@ extern "C" {
 #define G14V27_CMD_STRIDE 0x1000u
 #define G14V27_STREAM_STRIDE 0x400u
 #define G14V27_TRACKING_STRIDE 0x100u
-#define G14V27_CURSOR_STRIDE 0x40u
+#define G14V27_CURSOR_STRIDE 0x80u
 #define G14V27_EVENT_STAMP_STRIDE 0x40u
 #define G14V27_STAMP_STRIDE 0x80u
 #define G14V27_STAMP_STEP 0x100u
@@ -716,10 +716,102 @@ static const uint32_t g14v27_t8103_rel_b_f32[G14V27_T8103_OPP_COUNT] = {
 #define G14V27_SE_KP UINT32_C(0xc0a00000)
 #define G14V27_SE_KP1 UINT32_C(0xc1200000)
 
+/* T600x (M1 Pro/Max/Ultra) power and thermal constants: t600x-die0.dtsi and hw/t600x.rs. */
+#define G14V27_T600X_AVG_PWR_KI_DT UINT32_C(0x3c9d4952)  /* 2.4 * 0.008 */
+#define G14V27_T600X_AVG_PWR_KP UINT32_C(0x3fc00000)     /* 1.5 */
+#define G14V27_T600X_FAST_DIE0_KI_DT UINT32_C(0x40800000) /* 500 * 0.008 */
+#define G14V27_T600X_FAST_DIE0_KP UINT32_C(0x42900000)   /* 72 */
+#define G14V27_T600X_PPM_KI_DT UINT32_C(0x3e75c290)      /* 30 * 0.008 */
+#define G14V27_T600X_PPM_KP UINT32_C(0x3fc00000)         /* 1.5 */
+#define G14V27_T600X_PERF_KI UINT32_C(0x40c9999a)        /* 6.3 */
+#define G14V27_T600X_PERF_KP UINT32_C(0x417c0000)        /* 15.75 */
+#define G14V27_T600X_COEF_B UINT32_C(0x41500000)         /* 13.0 */
+#define G14V27_T600X_STATES 7u
+#define G14V27_T600X_CLUSTERS 4u
+#define G14V27_T600X_SGX_BYTES 0x1000000u /* gpu@406400000 "sgx" */
+
+/* unk_coef_a per cluster: 9.838, 9.819, 9.826, 9.799 */
+static const uint32_t g14v27_t600x_coef_a[G14V27_T600X_CLUSTERS] = {
+    UINT32_C(0x411d6873), UINT32_C(0x411d1aa0), UINT32_C(0x411d374c), UINT32_C(0x411cc8b4),
+};
+
+static inline uint32_t agxw_g14v27_is_t600x(uint32_t chip_id)
+{
+    return (chip_id == 0x6000u || chip_id == 0x6001u || chip_id == 0x6002u) ? 1u : 0u;
+}
+
+/* /chosen/aura,windows-gpu-power-v1 (Aura src/kboot.h, struct gpu_power_table): little-endian
+ * words; 8 header words, then freq_hz[8], power_mw[8], core_mv[4][8], sram_mv[4][8]. */
+#define G14V27_POWER_TABLE_PROPERTY "aura,windows-gpu-power-v1"
+#define G14V27_POWER_TABLE_MAGIC UINT32_C(0x57504147)
+#define G14V27_POWER_TABLE_BYTES 352u
+
+/* 0 when the property is a table for chip_id that the firmware can be given as it is. */
+static inline int agxw_g14v27_parse_power_table(const uint8_t *data, uint32_t size,
+                                                uint32_t chip_id,
+                                                struct agxw_g14v27_opp_table *out)
+{
+    uint32_t w[G14V27_POWER_TABLE_BYTES / 4u];
+    uint32_t i, j;
+
+    out->clusters = 0u;
+    if (data == NULL || size != G14V27_POWER_TABLE_BYTES)
+        return -1;
+    for (i = 0u; i < G14V27_POWER_TABLE_BYTES / 4u; i++)
+        w[i] = (uint32_t)data[4u * i] | ((uint32_t)data[4u * i + 1u] << 8) |
+               ((uint32_t)data[4u * i + 2u] << 16) | ((uint32_t)data[4u * i + 3u] << 24);
+    if (w[0] != G14V27_POWER_TABLE_MAGIC || w[1] != 1u || w[2] != G14V27_POWER_TABLE_BYTES ||
+        w[3] != chip_id || w[4] != G14V27_T600X_STATES || w[5] != G14V27_T600X_CLUSTERS)
+        return -1;
+    for (i = 0u; i < G14V27_T600X_STATES; i++)
+    {
+        out->freq_hz[i] = w[8u + i];
+        out->power_mw[i] = w[16u + i];
+        if (i != 0u && (out->freq_hz[i] <= out->freq_hz[i - 1u] ||
+                        out->power_mw[i] <= out->power_mw[i - 1u]))
+            return -1;
+        for (j = 0u; j < G14V27_T600X_CLUSTERS; j++)
+        {
+            out->core_mv[j][i] = w[24u + 8u * j + i];
+            out->sram_mv[j][i] = w[56u + 8u * j + i];
+            if (out->core_mv[j][i] == 0u || out->core_mv[j][i] > 2000u ||
+                out->sram_mv[j][i] < out->core_mv[j][i] || out->sram_mv[j][i] > 2000u)
+                return -1;
+        }
+    }
+    if (out->power_mw[G14V27_T600X_STATES - 1u] > 1000000u)
+        return -1;
+    out->clusters = G14V27_T600X_CLUSTERS;
+    return 0;
+}
+
+/* What the hardware data, controller, Globals and power record take from the chip's power
+ * description. Filled once at admission (init_power). */
+struct agxw_g14v27_power {
+    uint32_t t600x;
+    uint32_t rails;     /* distinct voltage lanes; the lanes past them repeat lane 0 */
+    uint32_t sram_lanes; /* SRAM lanes written; 0 = the family's default */
+    uint32_t freq_mhz[7];
+    uint32_t core_mv[4][7];
+    uint32_t sram_mv[4][7];
+    uint32_t rel_a_f32[7];
+    uint32_t rel_b_f32[7];
+    uint32_t max_power_mw;
+    uint32_t max_power_f32;
+    uint32_t pstate_related_k_f32; /* -600 / max_power */
+    uint32_t avg_ki_dt, avg_kp;
+    uint32_t fast_ki_dt, fast_kp;
+    uint32_t ppm_ki_dt, ppm_kp;
+    uint32_t perf_ki, perf_kp;
+    uint32_t boost_min_util, boost_ce_step;
+    uint32_t unk_87c, unk_8cc, unk_e24;
+    uint32_t zone0[3]; /* target, target - offset, filter; zero without power zones */
+};
+
 /* Controller live telemetry offsets (LAYOUT_G14G: delta 0, PERF_WORDS in g14_v27_2_abi.rs) */
 #define G14V27_CTRL_STATE_OFF 0x38u
-#define G14V27_CTRL_TARGET_OFF 0x3cu
-#define G14V27_CTRL_POWER_MW_OFF 0x188u
+#define G14V27_CTRL_TARGET_OFF 0x50u
+#define G14V27_CTRL_POWER_MW_OFF 0x218u
 #define G14V27_CTRL_TEMP_C_OFF 0x184u
 #define G14V27_POWER_SEQ_OFF 0x698u
 #define G14V27_POWER_AVG_MW_OFF 0x690u

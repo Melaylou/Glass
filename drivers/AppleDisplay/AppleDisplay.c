@@ -2442,6 +2442,7 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
      * panel to 120 Hz via A500/A463. */
     {
         BOOLEAN J516cOwner = FALSE;
+        BOOLEAN J316cOwner = FALSE;
 #if APPLE_DISPLAY_DIRECT_SESSION
         const struct asi_dcp_board_config *OwnerBoardPre =
             AppleDisplayDirectOwnerBoard();
@@ -2449,9 +2450,20 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
             (OwnerBoardPre->board_id == ASI_DCP_BOARD_J516C ||
              OwnerBoardPre->board_id == ASI_DCP_BOARD_J514S)) {
             J516cOwner = TRUE;
+        } else if (OwnerBoardPre != NULL &&
+                   OwnerBoardPre->board_id == ASI_DCP_BOARD_J316C) {
+            J316cOwner = TRUE;
         }
 #endif
-        if (J516cOwner) {
+        if (J316cOwner) {
+#if APPLE_DISPLAY_DIRECT_SESSION
+            /* J316c (ORDER-27.2-120HZ-HDR.md): follow the panel's actual
+             * active refresh rate directly; never reuse EnableFixed120Hz. */
+            RefreshHz = AppleDisplayDirectOwnerRefreshHz();
+#else
+            RefreshHz = 60u;
+#endif
+        } else if (J516cOwner) {
 #if APPLE_DISPLAY_DIRECT_SESSION
             RefreshHz = Fixed120Enabled ? AppleDisplayDirectOwnerRefreshHz() : 60u;
 #else
@@ -2497,7 +2509,8 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
             AppleDisplayDirectOwnerBoard();
         if (OwnerBoard != NULL &&
             (OwnerBoard->board_id == ASI_DCP_BOARD_J516C ||
-             OwnerBoard->board_id == ASI_DCP_BOARD_J514S)) {
+             OwnerBoard->board_id == ASI_DCP_BOARD_J514S ||
+             OwnerBoard->board_id == ASI_DCP_BOARD_J316C)) {
             PanelWidthMm = OwnerBoard->panel_width_mm;
             PanelHeightMm = OwnerBoard->panel_height_mm;
         } else if (OwnerBoard != NULL &&
@@ -2516,11 +2529,10 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
             PanelHeightMm = ASI_DISP_J313_HEIGHT_MM;
         }
         /* Preserve APPLE_DISPLAY_DEVICE / AGXW_ADAPTER crash-snapshot layout by
-         * keeping the J516c/J514s 256-byte HDR/P3 EDID alongside the 128-byte base. */
-        if (OwnerBoard != NULL &&
-            (OwnerBoard->board_id == ASI_DCP_BOARD_J516C ||
-             OwnerBoard->board_id == ASI_DCP_BOARD_J514S) &&
-            OwnerBoard->panel_peak_nits > OwnerBoard->panel_max_nits) {
+         * keeping the 256-byte HDR/P3 EDID alongside the 128-byte base.
+         * Follows AppleDisplayDirectOwnerHdrCapable() so J316c emits the HDR
+         * EDID if and only if J316cEnableHdr=1 (J516c/J514s unchanged). */
+        if (OwnerBoard != NULL && AppleDisplayDirectOwnerHdrCapable()) {
             EdidRc = asi_disp_edid_build_hdr_p3(
                 Device->PostDisplayInfo.Width, Device->PostDisplayInfo.Height,
                 PanelWidthMm, PanelHeightMm, OwnerBoard->panel_peak_nits,
@@ -2557,7 +2569,8 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
 #if APPLE_DISPLAY_DIRECT_SESSION
             /* J813 / J815 / J516c / J514s / J313 gate 6: the raster of its own geometry. */
             ((OwnerBoard != NULL &&
-              OwnerBoard->board_id == ASI_DCP_BOARD_J516C)
+              (OwnerBoard->board_id == ASI_DCP_BOARD_J516C ||
+               OwnerBoard->board_id == ASI_DCP_BOARD_J316C))
                  ? asi_disp_timing_j516c_fixed(RefreshHz, &Device->NativeTiming)
                  : (OwnerBoard != NULL &&
                     OwnerBoard->board_id == ASI_DCP_BOARD_J514S)

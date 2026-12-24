@@ -238,6 +238,16 @@ struct asi_direct_session_config {
     /* 1: S2R stops after Step 2 A534(0)/D572(0) panel-off, keeping DCP firmware
      * and DISP PMGR domains alive (T6031 Linux hw.s2r=false / pmp_report_disp). */
     uint8_t s2r_panel_off_only;
+    /* Optional per-start refresh request (0 = board default, 60 or 120). */
+    uint32_t requested_refresh_hz;
+    /* Optional per-start HDR override (enum asi_direct_hdr_override). */
+    uint8_t hdr_override;
+};
+
+enum asi_direct_hdr_override {
+    ASI_DIRECT_HDR_DEFAULT = 0,
+    ASI_DIRECT_HDR_FORCE_OFF = 1,
+    ASI_DIRECT_HDR_FORCE_ON = 2,
 };
 
 /* Linux dcp_get_disp_regs() on J813: disp-0..4, bw scratch, bw doorbell. */
@@ -471,7 +481,9 @@ struct asi_direct_session {
     /* Rulings E, F: why and where the owner stopped; no DART command, swap
      * or mailbox service after it. */
     uint8_t dart_stopped;      /* ASI_DIRECT_STOP_* */
+    uint32_t requested_refresh_hz; /* resolved per-start request: 60 or 120 */
     uint32_t active_refresh_hz; /* 60 inherited, or 120 after v27.2 ProMotion switch */
+    uint8_t hdr_enabled;       /* resolved per-start HDR gate: 0 = SDR, 1 = HDR */
     uint64_t last_swap_submit_ticks; /* 24 MHz DCP timebase of last accepted swap */
     uint32_t stop_chunk;       /* range command (1-based), or burst
                                   batch << 8 | flush */
@@ -515,6 +527,19 @@ int asi_direct_session_init(struct asi_direct_session *session,
 /* The whole adoption and IOMFB start. On failure session->step and
  * session->status say where; nothing given to the firmware is released. */
 int asi_direct_session_start(struct asi_direct_session *session);
+
+/* Pure outcome helper for the v27.2 120 Hz mode switch: returns 120 only when
+ * 120 Hz was requested, firmware accepted the switch, and no crash occurred. */
+uint32_t asi_direct_session_resolve_refresh_outcome(
+    uint32_t requested_refresh_hz, int set_mode_ok, int crashed);
+
+/* Pure per-frame EDR headroom gate used by asi_direct_session_present_scanout:
+ * returns 0/0 whenever session->hdr_enabled == 0 (even if headroom > 1000). */
+void asi_direct_session_apply_swap_edr(
+    const struct asi_direct_session *session,
+    uint32_t requested_headroom_x1000,
+    uint32_t *out_headroom_x1000,
+    uint32_t *out_peak_nits);
 
 /* After a successful start (or one stopped at config.last_step): handle at
  * most `budget` inbound messages (callbacks, AFK reports, system endpoints).

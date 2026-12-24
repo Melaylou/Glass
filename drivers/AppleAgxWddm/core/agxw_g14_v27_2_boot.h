@@ -51,14 +51,15 @@ struct agxw_g14v27_dm_queue {
 /* 48-slot double-buffered command pool (Linux v27_2.rs CommandPool). */
 struct agxw_g14v27_cmd_pool {
     struct agxw_g14v27_fw_obj commands; /* 2 * 48 * 0x1000 = 384 KiB */
-    struct agxw_g14v27_fw_obj streams;  /* 48 * 0x400 = 48 KiB */
-    struct agxw_g14v27_fw_obj tracking; /* 48 * 0x100 = 12 KiB */
-    struct agxw_g14v27_fw_obj cursors;  /* 48 * 0x40  = 3 KiB */
-    struct agxw_g14v27_fw_obj stamps;   /* 48 * 0x80  = 6 KiB */
+    struct agxw_g14v27_fw_obj streams;  /* 2 * 48 * 0x400 = 96 KiB */
+    struct agxw_g14v27_fw_obj tracking; /* 2 * 48 * 0x100 = 24 KiB */
+    struct agxw_g14v27_fw_obj cursors;  /* 2 * 48 * 0x80  = 12 KiB */
+    struct agxw_g14v27_fw_obj stamps;   /* 2 * 48 * 0x80  = 12 KiB */
     struct agxw_g14v27_fw_obj render_ts; /* 16 KiB in timestamp aperture */
     uint64_t published_mask;            /* bit i = which buffer (0/1) last published */
     uint64_t busy_mask;                 /* bit i = slot holds an in-flight command */
     uint64_t unacked_mask;              /* bit i = retired, cursor awaits tracking+0xc */
+    uint64_t used_mask;                 /* bit i = slot was published at least once */
     uint32_t next_slot;
     uint32_t skipped;
 };
@@ -77,6 +78,7 @@ typedef int (*agxw_g14v27_grow_fn)(void *ctx, uint32_t vm_slot, uint32_t buffer_
 struct agxw_g14v27_boot_state {
     struct agxw_g17_buffer self_buf;
     const struct agxw_g14v27_chip_spec *chip;
+    struct agxw_g14v27_power pwr;
     struct agxw_kernel_uat_page shadow_upper;
 
     /* Bump VA allocators per kernel half arena. */
@@ -118,6 +120,7 @@ struct agxw_g14v27_boot_state {
     /* Persistent queues (0=TA, 1=FS, 2=CP) and 48-slot command pool. */
     struct agxw_g14v27_dm_queue queues[3];
     struct agxw_g14v27_cmd_pool pool;
+    uint32_t context_writes; /* TTBAT slots written so far */
 
     /* Boot compute job buffers (ctx 0 client page + boot cmd/stream/tracking/cursor/ts). */
     struct agxw_g14v27_fw_obj boot_client;
@@ -169,6 +172,11 @@ struct agxw_g14v27_boot_state {
 
     /* Shared recovery diagnostic record (reuses AgxwG15RecoverDiag layout). */
     struct agxw_g15_recover_diag recover_diag;
+
+    /* Handoff lock attempts that found the firmware's flag set, stepped back, gave up. */
+    uint32_t handoff_contended;
+    uint32_t handoff_step_backs;
+    uint32_t handoff_timeouts;
 };
 
 /* ---- Primary boot/runtime API (dispatched by agxw_agx3_boot.c) --------------------- */
@@ -218,6 +226,10 @@ void agxw_g14_v27_2_boot_dm_cursors(const struct agxw_g17_boot *b, uint32_t dm, 
 
 /* 48-slot command pool helpers. */
 void agxw_g14_v27_2_pool_acknowledge(struct agxw_g17_boot *b);
+/* Whether a job may be sent while others are unfinished. */
+int agxw_g14_v27_2_pool_may_add(const struct agxw_g17_boot *b);
+/* After a completed recovery: no slot waits for a record of a job that failed. */
+void agxw_g14_v27_2_pool_forget_unacked(struct agxw_g17_boot *b);
 int agxw_g14_v27_2_pool_alloc_slots(struct agxw_g17_boot *b, uint32_t count, uint32_t out_slots[2]);
 void agxw_g14_v27_2_pool_slot_views(struct agxw_g17_boot *b, uint32_t slot, uint8_t **cmd_cpu,
                                     uint64_t *cmd_va, uint8_t **stream_cpu, uint64_t *stream_va,
@@ -233,6 +245,34 @@ int agxw_g14_v27_2_boot_halted(struct agxw_g17_boot *b);
 uint32_t agxw_g14_v27_2_boot_phase(const struct agxw_g17_boot *b);
 int agxw_g14_v27_2_boot_has_fault_snapshot(const struct agxw_g17_boot *b);
 uint64_t agxw_g14_v27_2_boot_fault_va(const struct agxw_g17_boot *b);
+/* The newest captured fault registers and the last failure event the firmware sent. */
+struct agxw_g14v27_fault_evidence
+{
+    uint64_t fault_info; /* SGX fault information as read, bit 0 = pending */
+    uint64_t fault_addr; /* decoded, 0 when none is pending */
+    uint32_t fender_state;
+    uint32_t captured;     /* 1: the registers were read for this failure */
+    uint32_t error_events; /* failure events since the start */
+    uint32_t event_words[18];
+    uint32_t pad;
+};
+void agxw_g14_v27_2_boot_fault_evidence(const struct agxw_g17_boot *b,
+                                        struct agxw_g14v27_fault_evidence *out);
+/* The handoff page's lock words now, and how this start's lock attempts went. */
+struct agxw_g14v27_handoff_evidence
+{
+    uint32_t locks; /* lock_ap | lock_fw << 8 */
+    uint32_t turn;
+    uint32_t cur_slot;
+    uint32_t contended;
+    uint32_t step_backs;
+    uint32_t timeouts;
+};
+/* ID words read at start (+0xd04000, cores and clusters, +0xd04018, +0xd0401c), then the three
+ * core masks and the three engine masks given to the firmware. No register access. */
+void agxw_g14_v27_2_boot_engine_ids(const struct agxw_g17_boot *b, uint32_t out[10]);
+void agxw_g14_v27_2_boot_handoff_evidence(const struct agxw_g17_boot *b,
+                                          struct agxw_g14v27_handoff_evidence *out);
 void agxw_g14_v27_2_boot_clear_fault_capture(struct agxw_g17_boot *b);
 void agxw_g14_v27_2_boot_capture_fault_snapshot(struct agxw_g17_boot *b);
 int agxw_g14_v27_2_boot_drain_recovery_rings(struct agxw_g17_boot *b);

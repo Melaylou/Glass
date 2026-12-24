@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Tue, 22 Dec 2026 12:00:00 +0100
+Subject: [PATCH] dxvk: tag opened shared images for plain layout
+
+Patch 0018 marks the creator's VkImageCreateInfo with the Aurora runtime
+record (0x7ff84159), so Honeykrisp keeps the shared surface uncompressed. The
+opener was left unmarked because AGX3 already refuses compression for external
+memory. AGX2 does not: there the opener computes a compressed layout, needs
+more memory than the creator allocated, and the import is refused (1024x1024:
+4227072 bytes against 4194304), or reads metadata that does not exist when the
+size happens to fit.
+
+Mark an image that imports a shared handle the same way. The record goes only
+on VkImageCreateInfo, never on the import's VkMemoryAllocateInfo, where it
+would ask for a new runtime allocation.
+---
+ src/dxvk/dxvk_image.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -383,7 +383,11 @@ namespace dxvk {
+
+     // Mark VkImageCreateInfo before auroraLinearInfo so tight-linear primaries
+     // still keep auroraLinearInfo at the pNext head.
+-    if (m_info.auroraRuntimeResource)
++    // An image that opens another device's surface needs the same mark: every
++    // creator in this UMD build is runtime-owned, so the memory holds a plain
++    // layout. Only the image record; the import keeps its own memory chain.
++    if (m_info.auroraRuntimeResource ||
++        (m_shared && m_info.sharing.mode == DxvkSharedHandleMode::Import))
+       auroraRuntimeImageInfo.pNext =
+         std::exchange(imageInfo.pNext, &auroraRuntimeImageInfo);
+
+--
+2.50.1

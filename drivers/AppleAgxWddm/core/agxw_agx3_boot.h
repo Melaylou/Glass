@@ -218,6 +218,9 @@ struct agxw_g17_boot_ops {
      * ASCWrap-v8 post-office mailbox windows. NULL on non-G18G SoCs. */
     void (*read128)(void *context, uint32_t window, uint32_t offset, uint64_t *lo, uint64_t *hi);
     void (*write128)(void *context, uint32_t window, uint32_t offset, uint64_t lo, uint64_t hi);
+    /* Optional, PASSIVE: a g14_v27_2 boot is about to enter trace.stage. The KMD saves the trace, so
+     * a stage that stops the machine is known afterwards. */
+    void (*on_stage)(void *context, uint32_t stage);
 };
 
 struct agxw_g17_boot_config {
@@ -278,6 +281,15 @@ struct agxw_g17_boot_config {
      * Auto-detected from g15c_text +0x200 header on single-ASC chips and from
      * DATA segment sizes on G17G/G17P/G18G. */
     uint32_t fw_v27_3;
+    /* T600x G13 (g14_v27_2): this chip's operating points from Aura, required there
+     * (agxw_g14v27_parse_power_table). clusters == 0: not supplied. */
+    struct agxw_g14v27_opp_table {
+        uint32_t clusters;
+        uint32_t freq_hz[7];
+        uint32_t power_mw[7];
+        uint32_t core_mv[4][7];
+        uint32_t sram_mv[4][7];
+    } g14_opp;
 };
 
 /* Detect macOS 27.3 (26C60/26C62, RTKit 3514.60.x or newer) from the +0x200
@@ -1235,6 +1247,7 @@ struct agxw_g17_perf_snapshot {
     uint32_t gpu_power_mw;
     uint32_t temp_c_raw;
     uint32_t effort;
+    uint32_t state_raw; /* G13/G14 on 27.2: the firmware's own word */
 };
 int agxw_g17_boot_read_perf(const struct agxw_g17_boot *boot,
                             struct agxw_g17_perf_snapshot *out);

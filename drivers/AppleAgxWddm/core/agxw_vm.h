@@ -123,6 +123,24 @@ int agxw_vm_release(struct agxw_vm_table *table, uint32_t vm_id);
 #define AGXW_VM_G17_LAST_CONTEXT 62u
 uint32_t agxw_vm_g17_pick_context(uint64_t busy);
 
+/* One TTBAT slot per address space (Linux mmu.rs bind_inner). A slot belongs to
+ * one process and root while a device uses it; devices with the same process
+ * and root share it. Pure; the caller serializes it and writes the hardware. */
+struct agxw_vm_g17_contexts {
+    uint64_t process[AGXW_VM_CONTEXT_COUNT];
+    uint64_t root[AGXW_VM_CONTEXT_COUNT];
+    uint64_t written[AGXW_VM_CONTEXT_COUNT]; /* the root the hardware slot names, 0 = none */
+    uint64_t returned[AGXW_VM_CONTEXT_COUNT];
+    uint32_t users[AGXW_VM_CONTEXT_COUNT];
+    uint64_t taken; /* in use, or never to be used again */
+    uint64_t clock;
+};
+/* The slot of this process and root, else the free slot returned longest ago; 0 when none is free. */
+uint32_t agxw_vm_g17_context_acquire(struct agxw_vm_g17_contexts *t, uint64_t process, uint64_t root);
+/* 1: that was the last user. The caller empties the hardware slot, then returns it. */
+int agxw_vm_g17_context_leave(struct agxw_vm_g17_contexts *t, uint32_t ctx);
+void agxw_vm_g17_context_return(struct agxw_vm_g17_contexts *t, uint32_t ctx);
+
 /*
  * G17 render: scheduler fences in submission order (security fix 2). Each
  * entry names the VM slot whose job owns it; a destroyed device's job moves to

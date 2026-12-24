@@ -118,6 +118,14 @@ static int fake_ram(void *ctx, uint64_t pa, uint64_t length)
     return pa < RAM_END && pa + length > RAM_START;
 }
 
+static uint64_t *new_table_at(struct fake *f, uint64_t pa)
+{
+    CHECK(f->table_count < MAX_TABLES);
+    f->table_pa[f->table_count] = pa;
+    memset(f->tables[f->table_count], 0, sizeof(f->tables[0]));
+    return f->tables[f->table_count++];
+}
+
 static uint64_t *new_table(struct fake *f, uint64_t *pa)
 {
     CHECK(f->table_count < MAX_TABLES);
@@ -830,6 +838,230 @@ int main(void)
                   NTASI_DART_T8110_HANDOFF_MMIO_ERR_TCR);
             CHECK(result.streams[2].attach_status ==
                   NTASI_DART_T8110_HANDOFF_MMIO_ERR_RANGE);
+        }
+    }
+
+    /* j316c (T6001 / M1 Max, 27.2) board profile + T6000 42-bit DART probe
+     * using the exact December j316c log DART table physical addresses:
+     *   dart-dcp   SID 0: root 0x10ffff04000, L2 0x10ffff08000
+     *   dart-disp0 SID 0: root 0x10ffff24000, L2 0x10ffff28000
+     *   dart-disp0 SID 4: root 0x10fffefc000, L2 0x10ffff00000
+     * Proves T6000 42-bit PA width and [39:10] PTE entry format differ from T8020. */
+    {
+        const struct asi_dcp_board_config *j316c =
+            asi_dcp_board_lookup(ASI_DCP_BOARD_J316C);
+        struct asi_direct_range wins[ASI_DIRECT_RESOURCE_COUNT] = {
+            {ASI_J316C_DISP_0_BASE, ASI_J316C_DISP_0_LENGTH},
+            {ASI_J316C_DISP_1_BASE, ASI_J316C_DISP_1_LENGTH},
+            {ASI_J316C_DISP0_DART_BASE, ASI_J316C_DISP0_DART_LENGTH},
+            {ASI_J316C_DCP_DART_BASE, ASI_J316C_DCP_DART_LENGTH},
+            {ASI_J316C_DISP_2_BASE, ASI_J316C_DISP_2_LENGTH},
+            {ASI_J316C_DISP_3_BASE, ASI_J316C_DISP_3_LENGTH},
+            {ASI_J316C_DISP_4_BASE, ASI_J316C_DISP_4_LENGTH},
+        };
+        struct asi_direct_range norm[ASI_DIRECT_RESOURCE_COUNT];
+        const uint64_t r0_pa = UINT64_C(0x10ffff24000);
+        const uint64_t l0_pa = UINT64_C(0x10ffff28000);
+        const uint64_t r4_pa = UINT64_C(0x10fffefc000);
+        const uint64_t l4_pa = UINT64_C(0x10ffff00000);
+        const uint64_t rd_pa = UINT64_C(0x10ffff04000);
+        const uint64_t ld_pa = UINT64_C(0x10ffff08000);
+        const uint64_t j316c_fb_pa = UINT64_C(0x10fe0000000);
+        const uint32_t j316c_fb_pages = 1024u; /* 16 MiB >= 8 MiB min */
+        uint64_t t6000_pte = 0, t8020_pte = 0, decoded = 0;
+
+        CHECK(j316c == &asi_dcp_board_j316c);
+        CHECK(j316c->proto == ASI_DCP_PROTO_V27_2 && j316c->dart_t6000 == 1u &&
+              j316c->dart_t8020 == 0u && j316c->panel_width == 3456u &&
+              j316c->panel_height == 2234u && j316c->preferred_refresh_hz == 60u);
+        /* D1: j316c disp0 clock-ids[0]=0x161 -> arm-io clock-frequencies=237333328 Hz */
+        CHECK(j316c->clock_count == 2u &&
+              j316c->clocks_hz[0] == UINT64_C(237333328) &&
+              j316c->clocks_hz[1] == 0u);
+        /* D2: bw_scratch_addr = pmgr_dcp(0x28e3d0000) + 0x988, 8-byte aligned inside disp-4; doorbell=0 */
+        CHECK(j316c->bw_scratch_addr == UINT64_C(0x28e3d0988) &&
+              (j316c->bw_scratch_addr & 7u) == 0u &&
+              j316c->bw_scratch_addr >= j316c->windows[ASI_DIRECT_DISP_4].start &&
+              j316c->bw_scratch_addr + 8u <=
+                  j316c->windows[ASI_DIRECT_DISP_4].start +
+                      j316c->windows[ASI_DIRECT_DISP_4].length &&
+              j316c->bw_doorbell_addr == 0u);
+        CHECK(asi_dcp_board_detect_from_windows(wins, ASI_DIRECT_RESOURCE_COUNT) ==
+              &asi_dcp_board_j316c);
+        CHECK(asi_direct_resources_validate_ex(j316c, wins,
+                                               ASI_DIRECT_RESOURCE_COUNT, 0,
+                                               norm) == ASI_DIRECT_OK);
+
+        /* Entry format proof: T6000 encodes 42-bit PA in [39:10] (shift 10, no DISABLE_SP);
+         * T8020 rejects 42-bit PA (exceeds 36-bit offset_mask [39:14]). */
+        CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t6000, l0_pa, 0,
+                                    &t6000_pte) == NTASI_DART_OK);
+        CHECK((t6000_pte & NTASI_DART_PTE_DISABLE_SP) == 0u);
+        CHECK(t6000_pte == ((UINT64_C(0xfff) << 40) | ((l0_pa >> 14) << 10) | 1u));
+        CHECK(ntasi_dart_pte_decode(&ntasi_dart_params_t6000, t6000_pte,
+                                    &decoded) == NTASI_DART_OK &&
+              decoded == l0_pa);
+        CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t8020, l0_pa, 0,
+                                    &t8020_pte) == NTASI_DART_ERR_RANGE);
+
+        /* Full 3-stream probe replay with December 42-bit root/L2 addresses. */
+        {
+            struct fake *g = &f;
+            struct asi_direct_probe_io io;
+            uint64_t *r0, *l0, *r4, *l4, *rd, *ld;
+
+            memset(g, 0, sizeof(*g));
+            g->board = j316c;
+            set_reg(g, ASI_DIRECT_DISP_3, j316c->asc_offset + 0x44u, 0x10u);
+            set_reg(g, ASI_DIRECT_DISP_3, j316c->asc_offset + 0x48u, 0x10u);
+            set_reg(g, ASI_DIRECT_DISP_3, j316c->mailbox_offset + 0x110u, 0x0u);
+            set_reg(g, ASI_DIRECT_DISP_3, j316c->mailbox_offset + 0x114u, 0x0u);
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_PARAMS1_OFFSET, 14u << 24);
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_PARAMS2_OFFSET, 1u);
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_CONFIG_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_CONFIG_LOCK);
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8020_HANDOFF_PARAMS1_OFFSET, 14u << 24);
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8020_HANDOFF_PARAMS2_OFFSET, 1u);
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8020_HANDOFF_CONFIG_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_CONFIG_LOCK);
+
+            r0 = new_table_at(g, r0_pa);
+            l0 = new_table_at(g, l0_pa);
+            CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t6000, l0_pa, 0,
+                                        &t6000_pte) == NTASI_DART_OK);
+            r0[1] = (t6000_pte & ntasi_dart_params_t6000.offset_mask) |
+                    NTASI_DART_PTE_VALID;
+            r0[128] = UINT64_C(0xdeadbeef00000001); /* past 4 GiB IAS: ignored */
+            for (uint32_t i = 0; i < j316c_fb_pages; ++i) {
+                CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t6000,
+                                            j316c_fb_pa + i * PAGE, 0,
+                                            &l0[i]) == NTASI_DART_OK);
+            }
+
+            r4 = new_table_at(g, r4_pa);
+            l4 = new_table_at(g, l4_pa);
+            CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t6000, l4_pa, 0,
+                                        &t6000_pte) == NTASI_DART_OK);
+            r4[2] = (t6000_pte & ntasi_dart_params_t6000.offset_mask) |
+                    NTASI_DART_PTE_VALID;
+            CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t6000,
+                                        UINT64_C(0x10ff0000000), 0, &l4[0]) ==
+                  NTASI_DART_OK);
+
+            rd = new_table_at(g, rd_pa);
+            ld = new_table_at(g, ld_pa);
+            CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t6000, ld_pa, 0,
+                                        &t6000_pte) == NTASI_DART_OK);
+            rd[1] = (t6000_pte & ntasi_dart_params_t6000.offset_mask) |
+                    NTASI_DART_PTE_VALID;
+            for (uint32_t i = 0; i < j316c_fb_pages; ++i) {
+                CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_t6000,
+                                            j316c_fb_pa + i * PAGE, 0,
+                                            &ld[i]) == NTASI_DART_OK);
+            }
+
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_TCR_BASE_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_TCR_TRANSLATE_ENABLE);
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_TTBR_BASE_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_TTBR_VALID |
+                        (uint32_t)(r0_pa >> 12));
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_TCR_BASE_OFFSET + 4u * 4u,
+                    NTASI_DART_T8020_HANDOFF_TCR_TRANSLATE_ENABLE);
+            set_reg(g, ASI_DIRECT_DISP0_DART,
+                    NTASI_DART_T8020_HANDOFF_TTBR_BASE_OFFSET + 16u * 4u,
+                    NTASI_DART_T8020_HANDOFF_TTBR_VALID |
+                        (uint32_t)(r4_pa >> 12));
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8020_HANDOFF_TCR_BASE_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_TCR_TRANSLATE_ENABLE |
+                        NTASI_DART_T8020_HANDOFF_TCR_BYPASS_DAPF);
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8020_HANDOFF_TTBR_BASE_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_TTBR_VALID |
+                        (uint32_t)(rd_pa >> 12));
+
+            io = io_for(g);
+            CHECK(asi_direct_probe_collect_ex(j316c, &io, &result) ==
+                  ASI_DIRECT_OK);
+            CHECK(g->foreign_reads == 0 && g->maps == g->unmaps);
+            CHECK(result.streams[0].dart_role == ASI_DIRECT_DISP0_DART &&
+                  result.streams[0].sid == 0u &&
+                  result.streams[0].attach_status == 0 &&
+                  result.streams[0].walked == 1u &&
+                  result.streams[0].pa_width == 42u &&
+                  result.streams[0].root_physical == r0_pa);
+            CHECK(result.streams[1].dart_role == ASI_DIRECT_DISP0_DART &&
+                  result.streams[1].sid == 4u &&
+                  result.streams[1].attach_status == 0 &&
+                  result.streams[1].walked == 1u &&
+                  result.streams[1].pa_width == 42u &&
+                  result.streams[1].root_physical == r4_pa);
+            CHECK(result.streams[2].dart_role == ASI_DIRECT_DCP_DART &&
+                  result.streams[2].sid == 0u &&
+                  result.streams[2].attach_status == 0 &&
+                  result.streams[2].walked == 1u &&
+                  result.streams[2].pa_width == 42u &&
+                  result.streams[2].root_physical == rd_pa);
+            CHECK(result.fb_status == ASI_DIRECT_OK &&
+                  result.fb_iova == UINT64_C(0x2000000) &&
+                  result.fb_physical_address == j316c_fb_pa &&
+                  result.fb_length == (uint64_t)j316c_fb_pages * PAGE);
+
+            /* Address-width proof: T8020 (36-bit) rejects December 42-bit root PA;
+             * T6000 (42-bit) rejects PA >= 2^42 (bit 42 set). */
+            set_reg(g, ASI_DIRECT_DCP_DART,
+                    NTASI_DART_T8020_HANDOFF_TTBR_BASE_OFFSET,
+                    NTASI_DART_T8020_HANDOFF_TTBR_VALID |
+                        (uint32_t)(UINT64_C(0x40000004000) >> 12));
+            CHECK(asi_direct_probe_collect_ex(j316c, &io, &result) ==
+                  ASI_DIRECT_OK);
+            CHECK(result.streams[2].attach_status ==
+                  NTASI_DART_T8110_HANDOFF_MMIO_ERR_RANGE);
+        }
+
+        /* J316c 120 Hz and HDR opt-in switch policy (ORDER-27.2-120HZ-HDR.md):
+         * only DWORD == 1 turns a mode on; missing/0/wrong-type/other => 60 Hz SDR;
+         * J516C, J514S, and J313 are completely unaffected. */
+        {
+            struct asi_direct_mode_policy pol;
+
+            CHECK(asi_direct_opt_in_dword(0, 1, 1u) == 0u);  /* missing */
+            CHECK(asi_direct_opt_in_dword(1, 0, 1u) == 0u);  /* wrong type */
+            CHECK(asi_direct_opt_in_dword(1, 1, 0u) == 0u);  /* explicit 0 */
+            CHECK(asi_direct_opt_in_dword(1, 1, 1u) == 1u);  /* explicit 1 */
+            CHECK(asi_direct_opt_in_dword(1, 1, 2u) == 0u);  /* non-1 */
+            CHECK(asi_direct_opt_in_dword(1, 1, 0xffffffffu) == 0u);
+
+            /* J316C: all four combinations + malformed values. */
+            asi_direct_resolve_mode_policy(&asi_dcp_board_j316c, 0u, 0u, &pol);
+            CHECK(pol.requested_refresh_hz == 60u && pol.hdr_enabled == 0u);
+            asi_direct_resolve_mode_policy(&asi_dcp_board_j316c, 1u, 0u, &pol);
+            CHECK(pol.requested_refresh_hz == 120u && pol.hdr_enabled == 0u);
+            asi_direct_resolve_mode_policy(&asi_dcp_board_j316c, 0u, 1u, &pol);
+            CHECK(pol.requested_refresh_hz == 60u && pol.hdr_enabled == 1u);
+            asi_direct_resolve_mode_policy(&asi_dcp_board_j316c, 1u, 1u, &pol);
+            CHECK(pol.requested_refresh_hz == 120u && pol.hdr_enabled == 1u);
+            asi_direct_resolve_mode_policy(&asi_dcp_board_j316c, 2u, 3u, &pol);
+            CHECK(pol.requested_refresh_hz == 60u && pol.hdr_enabled == 0u);
+
+            /* Other Macs unchanged regardless of J316c switches. */
+            asi_direct_resolve_mode_policy(&asi_dcp_board_j516c, 0u, 0u, &pol);
+            CHECK(pol.requested_refresh_hz == 120u && pol.hdr_enabled == 1u);
+            asi_direct_resolve_mode_policy(&asi_dcp_board_j516c, 1u, 1u, &pol);
+            CHECK(pol.requested_refresh_hz == 120u && pol.hdr_enabled == 1u);
+            asi_direct_resolve_mode_policy(&asi_dcp_board_j514s, 0u, 0u, &pol);
+            CHECK(pol.requested_refresh_hz == 120u && pol.hdr_enabled == 1u);
+            asi_direct_resolve_mode_policy(&asi_dcp_board_j313, 1u, 1u, &pol);
+            CHECK(pol.requested_refresh_hz == 60u && pol.hdr_enabled == 0u);
         }
     }
     puts("apple-display-j813: resource contract and read-only probe replay "

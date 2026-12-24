@@ -799,6 +799,80 @@ NTSTATUS AgxwDirectBindingClassifyLocked(
 }
 
 _Use_decl_annotations_
+VOID AgxwDirectBindingCleanWritebackLocked(
+    PAGXW_ADAPTER Adapter, uint32_t VmId, ULONG LimitUs,
+    AGXW_WRITEBACK_CLEAN *Out)
+{
+    PAGXW_DIRECT_BINDING_RUNTIME runtime;
+    PAGXW_DEVICE device;
+    PAGXW_PROCESS process;
+    AGXW_DIRECT_FLUSH_RUN run;
+    LARGE_INTEGER start;
+    LARGE_INTEGER frequency;
+    NTSTATUS status;
+    uint32_t slot;
+
+    RtlZeroMemory(Out, sizeof(*Out));
+    if (Adapter == NULL || VmId == 0u || VmId >= AGXW_VM_CONTEXT_COUNT ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        Out->Status = STATUS_INVALID_PARAMETER;
+        return;
+    }
+    runtime = (PAGXW_DIRECT_BINDING_RUNTIME)Adapter->DirectBindingRegistry;
+    device = Adapter->UserDevices[VmId];
+    process = device != NULL && device->Magic == AGXW_DEVICE_MAGIC &&
+                      device->Adapter == Adapter
+                  ? AgxwDirectBindingProcessLocked(Adapter, device->KmdProcess)
+                  : NULL;
+    if (runtime == NULL || runtime->Poisoned || process == NULL) {
+        Out->Status = STATUS_NOT_FOUND;
+        return;
+    }
+    start = KeQueryPerformanceCounter(&frequency);
+    AgxwDirectFlushRunBeginAccounted(
+        Adapter, &run, FALSE, AgxwDirectFlushAccountingNone);
+    run.CleanByAddress = TRUE;
+    for (slot = 0u; slot < runtime->Registry.binding_capacity; slot++) {
+        const struct agxw_direct_binding_entry *entry =
+            &runtime->Registry.bindings[slot];
+        enum agxw_direct_cache_class cache_class = AGXW_DIRECT_CACHE_UNKNOWN;
+
+        if (entry->state != AGXW_DIRECT_BINDING_SLOT_LIVE ||
+            entry->cache_class != AGXW_DIRECT_CACHE_WRITEBACK ||
+            entry->key.process_cookie != (uintptr_t)process ||
+            entry->key.process_generation != process->DirectBindingGeneration)
+            continue;
+        /* The same proof a submit needs before it maps a page cached. */
+        if (!NT_SUCCESS(AgxwDirectBindingClassifyLocked(
+                Adapter, VmId, entry->key.gpu_va, entry->physical_address,
+                &cache_class)) ||
+            cache_class != AGXW_DIRECT_CACHE_WRITEBACK) {
+            Out->Refused++;
+            continue;
+        }
+        status = AgxwDirectFlushRunAdd(
+            Adapter, &run, entry->physical_address);
+        if (!NT_SUCCESS(status)) {
+            if (NT_SUCCESS(Out->Status))
+                Out->Status = status;
+            continue;
+        }
+        Out->Pages++;
+        if ((Out->Pages & 255u) == 0u &&
+            (KeQueryPerformanceCounter(NULL).QuadPart - start.QuadPart) *
+                    1000000ll / frequency.QuadPart >= (LONGLONG)LimitUs) {
+            Out->Partial = TRUE;
+            break;
+        }
+    }
+    status = AgxwDirectFlushRunFinish(Adapter, &run);
+    if (!NT_SUCCESS(status) && NT_SUCCESS(Out->Status))
+        Out->Status = status;
+    Out->Us = (ULONG)((KeQueryPerformanceCounter(NULL).QuadPart -
+                       start.QuadPart) * 1000000ll / frequency.QuadPart);
+}
+
+_Use_decl_annotations_
 NTSTATUS AgxwDirectBindingResolveAllocationLocked(
     PAGXW_ADAPTER Adapter, HANDLE ProcessHandle,
     HANDLE AllocationHandle, uint64_t GpuVa,

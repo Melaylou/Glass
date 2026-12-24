@@ -5033,6 +5033,134 @@ NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
     return STATUS_SUCCESS;
 }
 
+#define AGXW_RESET_REQUESTS_WAIT_100NS 10000000ull /* 1 s */
+
+static BOOLEAN AgxwResetRequestsPause(ULONGLONG Deadline)
+{
+    LARGE_INTEGER due;
+
+    if (KeQueryInterruptTime() >= Deadline)
+        return FALSE;
+    due.QuadPart = -10000ll; /* 1 ms */
+    (void)KeDelayExecutionThread(KernelMode, FALSE, &due);
+    return TRUE;
+}
+
+_Use_decl_annotations_
+VOID AgxwCompletionResetRequestsBegin(
+    PAGXW_ADAPTER Adapter, AGXW_RESET_REQUESTS *Reset)
+{
+    ULONGLONG deadline =
+        KeQueryInterruptTime() + AGXW_RESET_REQUESTS_WAIT_100NS;
+
+    RtlZeroMemory(Reset, sizeof(*Reset));
+    /* From here on nothing else answers, retires or adds to the transaction.
+     * A contender leaves a wake behind, served when End releases the drain. */
+    while (!AgxwPreemptDrainAcquireOrWake(Adapter)) {
+        if (!AgxwResetRequestsPause(deadline)) {
+            Reset->DrainBusy = 1u;
+            return;
+        }
+    }
+    Reset->DrainOwned = TRUE;
+    /* New submits are held from here on, and with the state away from
+     * REPLAYING no held one starts. */
+    (void)AgxwSubmitPreemptAdmissionClose(Adapter);
+    Reset->StateBefore = (ULONG)InterlockedExchange(
+        &Adapter->PreemptTransactionState,
+        AGXW_PREEMPT_TRANSACTION_DRAINING);
+    deadline = KeQueryInterruptTime() + AGXW_RESET_REQUESTS_WAIT_100NS;
+    while (AgxwSubmitPreemptAdmissionReferenceCount(Adapter) != 0u) {
+        if (!AgxwResetRequestsPause(deadline)) {
+            Reset->SubmitsBusy = 1u;
+            break;
+        }
+    }
+}
+
+/* Mirrors the request half of AgxwCompletionAbandonAfterDmaStopLocked: the
+ * reset owns the old fence epoch, so nothing here is reported as completed,
+ * preempted or faulted. The paging queue stays, as it does there. */
+_Use_decl_annotations_
+VOID AgxwCompletionResetRequestsEnd(
+    PAGXW_ADAPTER Adapter, AGXW_RESET_REQUESTS *Reset)
+{
+    ULONGLONG deadline;
+    KIRQL old_irql;
+
+    Reset->Completed = (ULONG)InterlockedCompareExchange(
+        &Adapter->LastCompletedFence, 0, 0);
+    Reset->Newest = (ULONG)InterlockedCompareExchange64(
+        &Adapter->SubmitNewestFence, 0, 0);
+    if (!Reset->DrainOwned)
+        return;
+    KeAcquireSpinLock(&Adapter->LegacySchedulerLock, &old_irql);
+    Reset->Requests = Adapter->PreemptNotificationCount;
+    Reset->LastRequest = (ULONG)InterlockedCompareExchange(
+        &Adapter->PreemptLastFence, 0, 0);
+    RtlZeroMemory(
+        Adapter->PreemptNotifications,
+        sizeof(Adapter->PreemptNotifications));
+    RtlZeroMemory(
+        Adapter->PreemptNotificationEpochs,
+        sizeof(Adapter->PreemptNotificationEpochs));
+    Adapter->PreemptNotificationHead = 0u;
+    Adapter->PreemptNotificationTail = 0u;
+    WriteULongRelease(&Adapter->PreemptNotificationCount, 0u);
+    (void)InterlockedExchange(&Adapter->PreemptNotificationWakePending, 0);
+    (void)InterlockedExchange(
+        &Adapter->PreemptTransactionState,
+        AGXW_PREEMPT_TRANSACTION_DRAINING);
+    (void)InterlockedExchange(&Adapter->PreemptTransactionFence, 0);
+    (void)InterlockedExchange(&Adapter->PreemptTransactionEpoch, 0);
+    (void)InterlockedExchange(&Adapter->PreemptTransactionBoundaryReady, 0);
+    (void)InterlockedExchange(&Adapter->PreemptTransactionDpcTarget, 0);
+    KeReleaseSpinLock(&Adapter->LegacySchedulerLock, old_irql);
+
+    Reset->Held = (ULONG)InterlockedCompareExchange(
+        &Adapter->PreemptHeldSubmitCount, 0, 0);
+    Reset->Dependent = (ULONG)InterlockedCompareExchange(
+        &Adapter->FenceDependencyPendingCount, 0, 0);
+    deadline = KeQueryInterruptTime() + AGXW_RESET_REQUESTS_WAIT_100NS;
+    for (;;) {
+        LONG64 state = InterlockedCompareExchange64(
+            &Adapter->PreemptAdmissionRundown, 0, 0);
+
+        /* A held submit joins its list under an admission reference, so an
+         * empty list and an unchanged word without references mean that none
+         * is left behind a gate that is open again. */
+        if (agxw_preempt_admission_references((ULONGLONG)state) == 0u &&
+            AgxwSubmitDeferredResetDiscard(Adapter) &&
+            InterlockedCompareExchange64(
+                &Adapter->PreemptAdmissionRundown,
+                (LONG64)agxw_preempt_admission_reopen((ULONGLONG)state),
+                state) == state)
+            break;
+        if (!AgxwResetRequestsPause(deadline)) {
+            LONG64 seen;
+
+            /* Open is the only state in which work can go on. What is left
+             * stays listed and is counted. */
+            Reset->Left = (ULONG)(
+                InterlockedCompareExchange(
+                    &Adapter->PreemptHeldSubmitCount, 0, 0) +
+                InterlockedCompareExchange(
+                    &Adapter->FenceDependencyPendingCount, 0, 0));
+            do {
+                seen = InterlockedCompareExchange64(
+                    &Adapter->PreemptAdmissionRundown, 0, 0);
+            } while (InterlockedCompareExchange64(
+                         &Adapter->PreemptAdmissionRundown,
+                         (LONG64)agxw_preempt_admission_reopen(
+                             (ULONGLONG)seen),
+                         seen) != seen);
+            break;
+        }
+    }
+    AgxwPreemptDrainRelease(Adapter);
+    (void)AgxwCompletionKickSchedulerWorker(Adapter);
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwPreemptCommand(
     CONST HANDLE hAdapter,

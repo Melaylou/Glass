@@ -329,7 +329,7 @@ static int scanout_invalidate(struct asi_direct_stream_context *c)
         /* Older DART (< v2.2, e.g. T6031, or T8020 on T8103): issue whole-SID
          * flush for the scanout stream while keeping the same live-slot and
          * fault-baseline guards. */
-        command = s->board->dart_t8020
+        command = (s->board->dart_t8020 || s->board->dart_t6000)
                       ? NTASI_DART_T8020_HANDOFF_TLB_INVALIDATE
                       : (0x100u | c->sid);
         s->whole_sid0++;
@@ -382,7 +382,7 @@ static int dart_invalidate(void *opaque)
     t0 = s->ops.now_us(s->opaque);
     status = call_invalidate(s, c->stream, c->sid);
     if (status == ASI_DIRECT_INVALIDATE_TIMEOUT) {
-        uint32_t command = s->board->dart_t8020
+        uint32_t command = (s->board->dart_t8020 || s->board->dart_t6000)
                                ? NTASI_DART_T8020_HANDOFF_TLB_INVALIDATE
                                : (0x100u | c->sid);
         dart_stop(s, ASI_DIRECT_STOP_TIMEOUT, c->sid, command,
@@ -1174,6 +1174,29 @@ int asi_direct_session_init(struct asi_direct_session *session,
         session->proto = ASI_DCP_PROTO_V27_3;
     else
         session->proto = board->proto;
+    /* Resolve per-start refresh and HDR policy once without mutating const board. */
+    if (config->requested_refresh_hz == 120u)
+        session->requested_refresh_hz = 120u;
+    else if (config->requested_refresh_hz == 60u)
+        session->requested_refresh_hz = 60u;
+    else
+        session->requested_refresh_hz =
+            (board->preferred_refresh_hz == 120u) ? 120u : 60u;
+    session->active_refresh_hz = 60u;
+    if (config->hdr_override == ASI_DIRECT_HDR_FORCE_OFF) {
+        session->hdr_enabled = 0u;
+    } else if (config->hdr_override == ASI_DIRECT_HDR_FORCE_ON) {
+        session->hdr_enabled =
+            (board->panel_peak_nits > board->panel_max_nits) ? 1u : 0u;
+    } else {
+        /* Default: J316C starts SDR unless explicitly opted in; other boards
+         * keep their existing peak > max behavior unchanged. */
+        session->hdr_enabled =
+            (board->board_id != ASI_DCP_BOARD_J316C &&
+             board->panel_peak_nits > board->panel_max_nits)
+                ? 1u
+                : 0u;
+    }
     for (uint32_t i = 0; i < ASI_DIRECT_STREAM_COUNT; i++) {
         session->streams[i].session = session;
         session->streams[i].sid = board_stream_sid(board, i);
@@ -1239,10 +1262,12 @@ int asi_direct_session_start(struct asi_direct_session *session)
         uint64_t *const roots[NTASI_DART_HANDOFF_ROOT_COUNT] = {
             s->config.roots[i]};
         const struct ntasi_dart_params *dart_params =
-            s->board->dart_t8020
-                ? &ntasi_dart_params_t8020
-                : (s->board->dart_gen3 ? &ntasi_dart_params_gen3
-                                       : &ntasi_dart_params_t8110);
+            s->board->dart_t6000
+                ? &ntasi_dart_params_t6000
+                : (s->board->dart_t8020
+                       ? &ntasi_dart_params_t8020
+                       : (s->board->dart_gen3 ? &ntasi_dart_params_gen3
+                                              : &ntasi_dart_params_t8110));
 
         status = ntasi_dart_handoff_init_with_params(
             &s->dart[i], roots, s->board->arena_base, s->board->arena_length,
@@ -1432,17 +1457,17 @@ static int start_firmware(struct asi_direct_session *s)
      * fail-safe (keeps 60 Hz inherited mode if the mode switch is rejected). */
     s->active_refresh_hz = 60u;
     if (session_proto_is_v27(s) &&
-        s->board->preferred_refresh_hz == 120u &&
+        s->requested_refresh_hz == 120u &&
         s->client.timings_parsed &&
         s->client.timings.modes_seen > 1u &&
         s->client.timings.hz120.valid) {
+        int set_ok;
         s->dcpep.call_quiet_poll_limit = s->config.poll_limit;
         s->dcpep.call_deadline_us = now_us(s) + UINT64_C(8500000);
-        if (asi_dcp_v27_set_refresh_mode(&s->client, 120u, 0u) ==
-                ASI_DCP_H17G_CLIENT_OK &&
-            !s->crashed) {
-            s->active_refresh_hz = 120u;
-        }
+        set_ok = (asi_dcp_v27_set_refresh_mode(&s->client, 120u, 0u) ==
+                  ASI_DCP_H17G_CLIENT_OK) ? 1 : 0;
+        s->active_refresh_hz = asi_direct_session_resolve_refresh_outcome(
+            s->requested_refresh_hz, set_ok, s->crashed ? 1 : 0);
         s->dcpep.call_deadline_us = 0;
         if (s->crashed) {
             fail(s, ASI_DIRECT_SESSION_ERR_CRASHED, 0);
@@ -2004,8 +2029,9 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
         bytes > fb->length || fb->iova < session->board->dva_base ||
         (fb->iova & (ASI_DIRECT_SESSION_PAGE_SIZE - 1u)) != 0 ||
         fb->iova - session->board->dva_base >=
-            (session->board->dart_t8020 ? ASI_J313_DVA_LIMIT
-                                        : (UINT64_C(1) << 36)) ||
+            ((session->board->dart_t8020 || session->board->dart_t6000)
+                 ? ASI_J313_DVA_LIMIT
+                 : (UINT64_C(1) << 36)) ||
         (fb->format != ASI_DIRECT_SCANOUT_L10R &&
          fb->format != ASI_DIRECT_SCANOUT_BGRA8) ||
         nits == 0 || nits > session->board->panel_max_nits) {
@@ -2077,16 +2103,43 @@ int asi_direct_session_present_scanout(struct asi_direct_session *session,
     swap.brightness_update = true;
     swap.brightness_nits = nits;
     swap.brightness_max_nits = session->board->panel_max_nits;
-    if (fb->edr_headroom_x1000 > 1000u &&
+    asi_direct_session_apply_swap_edr(session, fb->edr_headroom_x1000,
+                                      &swap.edr_headroom_x1000,
+                                      &swap.edr_peak_nits);
+    return swap_run(session, result, &swap);
+}
+
+uint32_t asi_direct_session_resolve_refresh_outcome(
+    uint32_t requested_refresh_hz, int set_mode_ok, int crashed)
+{
+    if (requested_refresh_hz == 120u && set_mode_ok != 0 && crashed == 0)
+        return 120u;
+    return 60u;
+}
+
+void asi_direct_session_apply_swap_edr(
+    const struct asi_direct_session *session,
+    uint32_t requested_headroom_x1000,
+    uint32_t *out_headroom_x1000,
+    uint32_t *out_peak_nits)
+{
+    if (out_headroom_x1000 != NULL)
+        *out_headroom_x1000 = 0u;
+    if (out_peak_nits != NULL)
+        *out_peak_nits = 0u;
+    if (session == NULL || session->board == NULL || !session->hdr_enabled)
+        return;
+    if (requested_headroom_x1000 > 1000u &&
         session->board->panel_peak_nits > session->board->panel_max_nits) {
-        uint32_t hm = fb->edr_headroom_x1000;
+        uint32_t hm = requested_headroom_x1000;
         if (session->board->edr_ceiling_x1000 > 1000u &&
             hm > session->board->edr_ceiling_x1000)
             hm = session->board->edr_ceiling_x1000;
-        swap.edr_headroom_x1000 = hm;
-        swap.edr_peak_nits = session->board->panel_peak_nits;
+        if (out_headroom_x1000 != NULL)
+            *out_headroom_x1000 = hm;
+        if (out_peak_nits != NULL)
+            *out_peak_nits = session->board->panel_peak_nits;
     }
-    return swap_run(session, result, &swap);
 }
 
 void asi_direct_session_set_scaling(struct asi_direct_session *session,
@@ -4035,9 +4088,10 @@ int asi_direct_owner_burst(struct asi_direct_owner *o, struct asi_direct_session
             st = call_invalidate(s, ASI_DIRECT_STREAM_SCANOUT,
                                  s->board->sid_scanout);
             if (st == ASI_DIRECT_INVALIDATE_TIMEOUT) {
-                uint32_t cmd = s->board->dart_t8020
-                                   ? NTASI_DART_T8020_HANDOFF_TLB_INVALIDATE
-                                   : (0x100u | s->board->sid_scanout);
+                uint32_t cmd =
+                    (s->board->dart_t8020 || s->board->dart_t6000)
+                        ? NTASI_DART_T8020_HANDOFF_TLB_INVALIDATE
+                        : (0x100u | s->board->sid_scanout);
                 /* E: the burst ends here; a finding of its own. */
                 dart_stop(s, ASI_DIRECT_STOP_TIMEOUT, s->board->sid_scanout,
                           cmd, (uint32_t)(s->ops.now_us(s->opaque) - t0),

@@ -5397,6 +5397,111 @@ static void run_j313_t8020_contract(void)
                                     NTASI_DART_PTE_VALID));
         CHECK(mock.inv_stream_calls[ASI_DIRECT_STREAM_SCANOUT] == 2u);
     }
+
+    /* 4. j316c (T6001) session DART runtime + D4 0xfc000000 DVA limit + 42-bit PA proof. */
+    {
+        static uint64_t r_dcp[2048], r_pio[2048], r_scan[2048];
+        static struct asi_direct_session s;
+        static struct j313_dart_mock mock;
+        static struct asi_direct_external ext;
+        struct asi_direct_session_ops ops;
+        struct asi_direct_session_config cfg;
+        struct asi_direct_scanout fb;
+        struct asi_direct_swap_result sr;
+        const uint64_t t6000_l2_0 = UINT64_C(0x10ffff08000);
+        const uint64_t t6000_l2_1 = UINT64_C(0x10ffff28000);
+        const uint64_t t6000_l2_2 = UINT64_C(0x10ffff2c000);
+        const uint64_t good_42bit = UINT64_C(0x10fe0000000);
+        const uint64_t bad_43bit = UINT64_C(0x40000004000);
+        uint64_t iova = 0u, token = 0u, dva = 0u;
+
+        memset(r_dcp, 0, sizeof(r_dcp));
+        memset(r_pio, 0, sizeof(r_pio));
+        memset(r_scan, 0, sizeof(r_scan));
+        memset(&mock, 0, sizeof(mock));
+        mock.table_pa[0] = t6000_l2_0;
+        mock.table_pa[1] = t6000_l2_1;
+        mock.table_pa[2] = t6000_l2_2;
+
+        memset(&ops, 0, sizeof(ops));
+        ops.cpu_read32 = j313_dummy_r32;
+        ops.mailbox_read32 = j313_dummy_r32;
+        ops.mailbox_read64 = j313_dummy_r64;
+        ops.mailbox_write64 = j313_dummy_w64;
+        ops.dma_read_barrier = j313_barrier;
+        ops.dma_write_barrier = j313_barrier;
+        ops.allocate_pages = j313_dummy_alloc_pages;
+        ops.release_pages = j313_dummy_rel_pages;
+        ops.allocate_table = j313_alloc_table;
+        ops.release_table = j313_rel_table;
+        ops.publish_barrier = j313_barrier;
+        ops.invalidate = j313_dummy_inv;
+        ops.invalidate_stream = j313_inv_stream;
+        ops.dart_errors = j313_dummy_dart_errors;
+        ops.pump = j313_dummy_pump;
+        ops.now_us = j313_dummy_now;
+        ops.wall_clock_ms = j313_dummy_now;
+        ops.prop_alloc = j313_dummy_prop_alloc;
+        ops.prop_free = j313_dummy_prop_free;
+
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.board = &asi_dcp_board_j316c;
+        cfg.roots[ASI_DIRECT_STREAM_DCP] = r_dcp;
+        cfg.roots[ASI_DIRECT_STREAM_PIODMA] = r_pio;
+        cfg.roots[ASI_DIRECT_STREAM_SCANOUT] = r_scan;
+        cfg.clock_hz = ASI_J316C_CLOCK0_HZ;
+        cfg.poll_limit = 16u;
+
+        CHECK(asi_direct_session_init(&s, &ops, &mock, &cfg) ==
+              ASI_DIRECT_SESSION_OK);
+        (void)asi_direct_session_start(&s);
+        CHECK(s.step >= ASI_DIRECT_STEP_RTKIT);
+        CHECK(s.dart[ASI_DIRECT_STREAM_DCP].initialized == 1u &&
+              s.dart[ASI_DIRECT_STREAM_SCANOUT].initialized == 1u);
+
+        /* T6000 PTE encoding for 42-bit PA: bits [39:10], no DISABLE_SP. */
+        CHECK(ntasi_dart_handoff_map_pages(&s.dart[ASI_DIRECT_STREAM_DCP],
+                                           &good_42bit, 1u, &iova) ==
+              NTASI_DART_HANDOFF_OK);
+        CHECK(iova == ASI_J316C_ARENA_BASE);
+        CHECK(r_dcp[96] == (((t6000_l2_0 >> 14) << 10) | NTASI_DART_PTE_VALID));
+        CHECK(mock.tables[0][0] ==
+              (((good_42bit >> 14) << 10) | (UINT64_C(0xfff) << 40) |
+               NTASI_DART_PTE_VALID));
+
+        /* External scanout on j316c: accept 42-bit PA, reject >= 2^42 PA. */
+        s.started = 1;
+        CHECK(asi_direct_session_map_scanout(&s, good_42bit, PAGE, &iova) ==
+              ASI_DIRECT_SESSION_OK);
+        memset(&ext, 0, sizeof(ext));
+        ext.session = &s;
+        ext.active = 1u;
+        ext.next_token = 1u;
+        ext.inherited.width = 64u;
+        ext.inherited.height = 64u;
+        ext.inherited.stride = 256u;
+        CHECK(asi_direct_external_map(&ext, &bad_43bit, 1u, 64u, 64u, 256u,
+                                      APPLE_DISPLAY_FMT_BGRA8888, &token,
+                                      &dva) == ASI_DIRECT_SESSION_ERR_ARGUMENT);
+        ext.active = 1u;
+        CHECK(asi_direct_external_map(&ext, &good_42bit, 1u, 64u, 64u, 256u,
+                                      APPLE_DISPLAY_FMT_BGRA8888, &token,
+                                      &dva) == ASI_DIRECT_SESSION_OK);
+        CHECK(token == 1u && dva == ASI_J316C_ARENA_BASE + UINT64_C(0x2000000));
+
+        /* D4: T6000 DVA limit must be 0xfc000000 (not 1ULL << 36). */
+        s.client.dfb_width = ASI_J316C_PANEL_WIDTH;
+        s.client.dfb_height = ASI_J316C_PANEL_HEIGHT;
+        memset(&fb, 0, sizeof(fb));
+        fb.width = 64u;
+        fb.height = 64u;
+        fb.stride = 256u;
+        fb.length = 64u * 256u;
+        fb.iova = ASI_J313_DVA_LIMIT; /* 0xfc000000: must be rejected */
+        fb.format = ASI_DIRECT_SCANOUT_BGRA8;
+        CHECK(asi_direct_session_present_scanout(&s, &fb, 100u, &sr) ==
+              ASI_DIRECT_SESSION_ERR_SCANOUT);
+    }
 }
 
 static void run_scaled_external_scanout(void)
@@ -5438,6 +5543,9 @@ static void run_scaled_external_scanout(void)
     ops.pump = j313_dummy_pump;
     ops.now_us = j313_dummy_now;
     ops.wall_clock_ms = j313_dummy_now;
+    ops.prop_alloc = j313_dummy_prop_alloc;
+    ops.prop_free = j313_dummy_prop_free;
+    ops.invalidate_range = op_invalidate_range;
     ops.prop_alloc = j313_dummy_prop_alloc;
     ops.prop_free = j313_dummy_prop_free;
 
@@ -5492,6 +5600,107 @@ static void run_scaled_external_scanout(void)
     CHECK(asi_direct_external_reconfigure(&ext, token, 256u, 192u, 1024u) == 0);
 }
 
+static void run_j316c_mode_switches(void)
+{
+    static uint64_t r_dcp[2048], r_pio[2048], r_scan[2048];
+    static struct asi_direct_session s;
+    static struct j313_dart_mock mock;
+    struct asi_direct_session_ops ops;
+    struct asi_direct_session_config cfg;
+    uint32_t out_hm = 0u, out_peak = 0u;
+
+    memset(r_dcp, 0, sizeof(r_dcp));
+    memset(r_pio, 0, sizeof(r_pio));
+    memset(r_scan, 0, sizeof(r_scan));
+    memset(&mock, 0, sizeof(mock));
+    mock.table_pa[0] = UINT64_C(0x802000000);
+    mock.table_pa[1] = UINT64_C(0x802004000);
+    mock.table_pa[2] = UINT64_C(0x802008000);
+
+    memset(&ops, 0, sizeof(ops));
+    ops.cpu_read32 = j313_dummy_r32;
+    ops.mailbox_read32 = j313_dummy_r32;
+    ops.mailbox_read64 = j313_dummy_r64;
+    ops.mailbox_write64 = j313_dummy_w64;
+    ops.dma_read_barrier = j313_barrier;
+    ops.dma_write_barrier = j313_barrier;
+    ops.allocate_pages = j313_dummy_alloc_pages;
+    ops.release_pages = j313_dummy_rel_pages;
+    ops.allocate_table = j313_alloc_table;
+    ops.release_table = j313_rel_table;
+    ops.publish_barrier = j313_barrier;
+    ops.invalidate = j313_dummy_inv;
+    ops.invalidate_stream = j313_inv_stream;
+    ops.dart_errors = j313_dummy_dart_errors;
+    ops.pump = j313_dummy_pump;
+    ops.now_us = j313_dummy_now;
+    ops.wall_clock_ms = j313_dummy_now;
+    ops.prop_alloc = j313_dummy_prop_alloc;
+    ops.prop_free = j313_dummy_prop_free;
+    ops.invalidate_range = op_invalidate_range;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.board = &asi_dcp_board_j316c;
+    cfg.roots[ASI_DIRECT_STREAM_DCP] = r_dcp;
+    cfg.roots[ASI_DIRECT_STREAM_PIODMA] = r_pio;
+    cfg.roots[ASI_DIRECT_STREAM_SCANOUT] = r_scan;
+    cfg.clock_hz = ASI_J316C_CLOCK0_HZ;
+    cfg.poll_limit = 16u;
+
+    /* 1. Default (0/0): 60 Hz SDR, headroom suppressed even if requested. */
+    CHECK(asi_direct_session_init(&s, &ops, &mock, &cfg) == ASI_DIRECT_SESSION_OK);
+    CHECK(s.requested_refresh_hz == 60u && s.active_refresh_hz == 60u &&
+          s.hdr_enabled == 0u);
+    out_hm = 9999u;
+    out_peak = 9999u;
+    asi_direct_session_apply_swap_edr(&s, 8000u, &out_hm, &out_peak);
+    CHECK(out_hm == 0u && out_peak == 0u);
+
+    /* 2. 120 Hz on, HDR off. */
+    cfg.requested_refresh_hz = 120u;
+    cfg.hdr_override = ASI_DIRECT_HDR_FORCE_OFF;
+    CHECK(asi_direct_session_init(&s, &ops, &mock, &cfg) == ASI_DIRECT_SESSION_OK);
+    CHECK(s.requested_refresh_hz == 120u && s.active_refresh_hz == 60u &&
+          s.hdr_enabled == 0u);
+    asi_direct_session_apply_swap_edr(&s, 8000u, &out_hm, &out_peak);
+    CHECK(out_hm == 0u && out_peak == 0u);
+
+    /* Firmware accepts vs refuses 120 Hz: refusal keeps both panel & Windows at 60. */
+    CHECK(asi_direct_session_resolve_refresh_outcome(120u, 1, 0) == 120u);
+    CHECK(asi_direct_session_resolve_refresh_outcome(120u, 0, 0) == 60u);
+    CHECK(asi_direct_session_resolve_refresh_outcome(120u, 1, 1) == 60u);
+    CHECK(asi_direct_session_resolve_refresh_outcome(60u, 1, 0) == 60u);
+
+    /* 3. 60 Hz, HDR on: headroom passes through and clamps to 16x / 1600 nits. */
+    cfg.requested_refresh_hz = 60u;
+    cfg.hdr_override = ASI_DIRECT_HDR_FORCE_ON;
+    CHECK(asi_direct_session_init(&s, &ops, &mock, &cfg) == ASI_DIRECT_SESSION_OK);
+    CHECK(s.requested_refresh_hz == 60u && s.hdr_enabled == 1u);
+    asi_direct_session_apply_swap_edr(&s, 8000u, &out_hm, &out_peak);
+    CHECK(out_hm == 8000u && out_peak == 1600u);
+    asi_direct_session_apply_swap_edr(&s, 25000u, &out_hm, &out_peak);
+    CHECK(out_hm == 16000u && out_peak == 1600u);
+
+    /* 4. 120 Hz + HDR on. */
+    cfg.requested_refresh_hz = 120u;
+    cfg.hdr_override = ASI_DIRECT_HDR_FORCE_ON;
+    CHECK(asi_direct_session_init(&s, &ops, &mock, &cfg) == ASI_DIRECT_SESSION_OK);
+    CHECK(s.requested_refresh_hz == 120u && s.hdr_enabled == 1u);
+
+    /* 5. J516C, J514S, J313 defaults unchanged when config overrides are 0. */
+    cfg.requested_refresh_hz = 0u;
+    cfg.hdr_override = ASI_DIRECT_HDR_DEFAULT;
+    cfg.board = &asi_dcp_board_j516c;
+    CHECK(asi_direct_session_init(&s, &ops, &mock, &cfg) == ASI_DIRECT_SESSION_OK);
+    CHECK(s.requested_refresh_hz == 120u && s.hdr_enabled == 1u);
+    cfg.board = &asi_dcp_board_j514s;
+    CHECK(asi_direct_session_init(&s, &ops, &mock, &cfg) == ASI_DIRECT_SESSION_OK);
+    CHECK(s.requested_refresh_hz == 120u && s.hdr_enabled == 1u);
+    cfg.board = &asi_dcp_board_j313;
+    CHECK(asi_direct_session_init(&s, &ops, &mock, &cfg) == ASI_DIRECT_SESSION_OK);
+    CHECK(s.requested_refresh_hz == 60u && s.hdr_enabled == 0u);
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : getenv("J813_SESSION_REPLAY_DIR");
@@ -5533,6 +5742,7 @@ int main(int argc, char **argv)
     run_cold_restart_leftovers();
     run_j313_t8020_contract();
     run_scaled_external_scanout();
+    run_j316c_mode_switches();
     sim_reset(&linux_0x40);
     puts("J813 DCP session: simulated-DCP replay (RTKit WAKE, AFK rings at "
          "0x40/0x80, remote allocator, SET_SHMEM, A401..A412, DART buffers) "

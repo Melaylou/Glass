@@ -7,6 +7,7 @@
 #include "AppleAgxWddm.h"
 #include "agxw_unified_resources.h"
 #include "agxw_agx3_boot.h"
+#include "agxw_g14_v27_2_boot.h"
 #include "agxw_unified_noprod.h"
 #include "agxw_unified_admission.h"
 #include "../../../common/adt/AppleAdtCore.h"
@@ -153,6 +154,45 @@ static BOOLEAN AgxwResolveProfileFromLiveAdt(uint32_t *ProfileIdOut)
         return FALSE;
     *ProfileIdOut = resolved;
     return TRUE;
+}
+
+typedef struct _AGXW_POWER_TABLE_QUERY {
+    uint32_t ChipId;
+    struct agxw_g14v27_opp_table *Table;
+    int Found;
+} AGXW_POWER_TABLE_QUERY;
+
+static int AgxwPowerTableCallback(const char *const *path, const uint32_t *pathLen, uint32_t depth,
+                                  const char *propName, const uint8_t *propVal, uint32_t propSize,
+                                  uint32_t propRawSize, void *userCtx)
+{
+    AGXW_POWER_TABLE_QUERY *q = (AGXW_POWER_TABLE_QUERY *)userCtx;
+
+    UNREFERENCED_PARAMETER(propRawSize);
+    if (depth != 1u || !AppleAdtStrEq(path[1], pathLen[1], "chosen") ||
+        !AppleAdtStrEq(propName, 32u, G14V27_POWER_TABLE_PROPERTY))
+        return 1;
+    q->Found = agxw_g14v27_parse_power_table(propVal, propSize, q->ChipId, q->Table) == 0;
+    return 0;
+}
+
+/* This chip's operating points, as Aura publishes them on /chosen (T600x). PASSIVE. */
+BOOLEAN AgxwUnifiedReadPowerTable(uint32_t ChipId, struct agxw_g14v27_opp_table *Table)
+{
+    PHYSICAL_ADDRESS adtPhys;
+    uint32_t mapBytes = AppleAdtMapBytesForChip(ChipId);
+    const uint8_t *full;
+    AGXW_POWER_TABLE_QUERY query = {ChipId, Table, 0};
+
+    Table->clusters = 0u;
+    adtPhys.QuadPart = (LONGLONG)AppleAdtAuraEl2PaFromMmfr0(
+        (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0)));
+    full = (const uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
+    if (full == NULL)
+        return FALSE;
+    (VOID)AppleAdtWalkProps(full, mapBytes, AgxwPowerTableCallback, &query);
+    MmUnmapIoSpace((PVOID)full, mapBytes);
+    return query.Found != 0;
 }
 
 /* Bounded exact hardware ID lookup across all supported unified Apple Silicon

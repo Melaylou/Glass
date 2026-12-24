@@ -30,6 +30,7 @@ enum asi_dcp_board_id {
     ASI_DCP_BOARD_J313 = 3,
     ASI_DCP_BOARD_J514S = 4,
     ASI_DCP_BOARD_J804 = 5,
+    ASI_DCP_BOARD_J316C = 6,
 };
 
 enum asi_dcp_proto_kind {
@@ -182,6 +183,62 @@ enum asi_direct_role {
 #define ASI_J313_PANEL_PEAK_NITS 420u
 #define ASI_J313_EDR_CEILING_X1000 1000u
 #define ASI_J313_PREFERRED_REFRESH_HZ 60u
+
+/* j316c (MacBookPro18,2, T6001 / Apple M1 Max, macOS 27.2) internal display.
+ * Every hardware value's source:
+ *   - windows[0..6]: live IODeviceTree on this Mac (disp0/dcp/dart-disp0/dart-dcp
+ *     reg[]), with disp-0 clamped to 0x1304000 below dart-disp0 (0x38b304000) to
+ *     match AuraGenericGpuDevice.c; D411 length 0x3000000 is raw disp0 reg[0].
+ *   - ASC_OFFSET 0x400000 / MAILBOX_OFFSET 0x408000: live dcp reg[0] 0x38bc00000
+ *     minus disp0 reg[3] 0x38b800000.
+ *   - SIDs (scanout=0, piodma=4, dcp=0): December j316c boot logs
+ *     (auralog-disprw-20261211-001923Z.txt).
+ *   - DVA_BASE 0x0 / ARENA [0xc0000000, 0xd0000000): T6000 32-bit IAS (126 L1
+ *     slots of 32 MiB in TTBR0; slots 96..103 above iBoot/Aura low DVAs).
+ *   - BW_SCRATCH_BASE 0x28e3d0988: Linux t600x-die0.dtsi apple,bw-scratch
+ *     <&pmgr_dcp 0 4 0x988>, pmgr_dcp=0x28e3d0000 (disp-4); doorbell=0 (none).
+ *   - CLOCK0_HZ 237333328: this Mac's ADT disp0 clock-ids[0]=0x161 -> arm-io
+ *     clock-frequencies[0x61]=237333328 (matches Linux t600x-common.dtsi clk_disp0).
+ *   - Panel 3456x2234 / stride 13824 / 346x223 mm / 500-1600 nits / 16000 EDR:
+ *     this Mac's 16" XDR panel (same panel geometry as J516c).
+ *   - PREFERRED_REFRESH_HZ 60: chosen (first GPU boots run
+ *     at 60 Hz and SDR; 120 Hz and HDR are later steps). */
+#define ASI_J316C_DISP_0_BASE UINT64_C(0x38a000000)
+#define ASI_J316C_DISP_0_LENGTH UINT64_C(0x1304000)
+#define ASI_J316C_DISP_0_D411_LENGTH UINT64_C(0x3000000)
+#define ASI_J316C_DISP_1_BASE UINT64_C(0x38b320000)
+#define ASI_J316C_DISP_1_LENGTH UINT64_C(0x4000)
+#define ASI_J316C_DISP0_DART_BASE UINT64_C(0x38b304000)
+#define ASI_J316C_DISP0_DART_LENGTH UINT64_C(0x4000)
+#define ASI_J316C_DCP_DART_BASE UINT64_C(0x38b30c000)
+#define ASI_J316C_DCP_DART_LENGTH UINT64_C(0x4000)
+#define ASI_J316C_DISP_2_BASE UINT64_C(0x38b344000)
+#define ASI_J316C_DISP_2_LENGTH UINT64_C(0x4000)
+#define ASI_J316C_DISP_3_BASE UINT64_C(0x38b800000)
+#define ASI_J316C_DISP_3_LENGTH UINT64_C(0x800000)
+#define ASI_J316C_DISP_4_BASE UINT64_C(0x28e3d0000)
+#define ASI_J316C_DISP_4_LENGTH UINT64_C(0x4000)
+#define ASI_J316C_BW_SCRATCH_BASE UINT64_C(0x28e3d0988)
+#define ASI_J316C_ASC_OFFSET UINT32_C(0x400000)
+#define ASI_J316C_MAILBOX_OFFSET UINT32_C(0x408000)
+#define ASI_J316C_SCANOUT_SID 0u
+#define ASI_J316C_PIODMA_SID 4u
+#define ASI_J316C_DCP_SID 0u
+#define ASI_J316C_DVA_BASE UINT64_C(0x0)
+#define ASI_J316C_ARENA_BASE UINT64_C(0xc0000000)
+#define ASI_J316C_ARENA_LENGTH UINT64_C(0x10000000)
+#define ASI_J316C_CLOCK0_HZ UINT64_C(237333328)
+#define ASI_J316C_PRIMARY_SLOT 0u
+#define ASI_J316C_CURSOR_SLOT 1u
+#define ASI_J316C_PANEL_WIDTH 3456u
+#define ASI_J316C_PANEL_HEIGHT 2234u
+#define ASI_J316C_PANEL_STRIDE 13824u
+#define ASI_J316C_PANEL_WIDTH_MM 346u
+#define ASI_J316C_PANEL_HEIGHT_MM 223u
+#define ASI_J316C_PANEL_MAX_NITS 500u
+#define ASI_J316C_PANEL_PEAK_NITS 1600u    /* live IODeviceTree LmaxProduct = <00004006> (1600.0 nits, 16.16) */
+#define ASI_J316C_EDR_CEILING_X1000 16000u /* live IODeviceTree EDRPotentialHeadroom = <00001000> (16.0x, 16.16) */
+#define ASI_J316C_PREFERRED_REFRESH_HZ 60u
 
 #define ASI_J813_DISP_0_BASE UINT64_C(0x284000000)
 #define ASI_J813_DISP_0_LENGTH UINT64_C(0xb1c000)
@@ -338,6 +395,7 @@ struct asi_dcp_board_config {
     uint64_t crashlog_iova;
     uint32_t crashlog_size;
     uint8_t dart_t8020; /* 0 = T8110/T6031 DART, 1 = T8020 (T8103) DART */
+    uint8_t dart_t6000; /* 1 = T6000 (T6000/T6001) DART: T8020 regs + 42-bit PA / 39:10 PTEs */
     uint8_t dart_gen3;  /* 1 = Gen3 DART (T8152): 37:10 PTEs + EL2 TLBI HVC */
     uint8_t asc_v8_postoffice; /* 1 = ASCWrap v8 external post-office mailbox */
     uint64_t postoffice_mbox_pa;
@@ -350,6 +408,7 @@ extern const struct asi_dcp_board_config asi_dcp_board_j516c;
 extern const struct asi_dcp_board_config asi_dcp_board_j514s;
 extern const struct asi_dcp_board_config asi_dcp_board_j313;
 extern const struct asi_dcp_board_config asi_dcp_board_j804;
+extern const struct asi_dcp_board_config asi_dcp_board_j316c;
 
 const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id);
 const struct asi_dcp_board_config *asi_dcp_board_detect_from_windows(
@@ -465,5 +524,22 @@ int asi_direct_probe_collect_ex(const struct asi_dcp_board_config *board,
  * 0 if the buffer is too small. */
 size_t asi_direct_probe_serialize(const struct asi_direct_probe_result *result,
                                 uint8_t *out, size_t size);
+
+/* Strict opt-in REG_DWORD helper (ORDER-27.2-120HZ-HDR.md): returns 1 only
+ * when the value is present, has type REG_DWORD (4 bytes), and equals 1. */
+uint8_t asi_direct_opt_in_dword(int present, int type_is_dword,
+                                uint32_t raw_value);
+
+struct asi_direct_mode_policy {
+    uint32_t requested_refresh_hz; /* 60 or 120 */
+    uint8_t hdr_enabled;           /* 0 or 1 */
+};
+
+/* Resolve per-start refresh and HDR policy for `board`. J316c switches apply
+ * only to ASI_DCP_BOARD_J316C; all other boards keep their exact defaults. */
+void asi_direct_resolve_mode_policy(const struct asi_dcp_board_config *board,
+                                    uint8_t j316c_enable_120hz,
+                                    uint8_t j316c_enable_hdr,
+                                    struct asi_direct_mode_policy *out);
 
 #endif

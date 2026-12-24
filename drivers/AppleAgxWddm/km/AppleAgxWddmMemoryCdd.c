@@ -3768,6 +3768,7 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     uint64_t capacity = 0;
     uint64_t write_capacity = 0;
     AGXW_PRIMARY_WRITE_SET *set = NULL;
+    const VOID *noted = NULL;
     NTSTATUS status;
     uint32_t fail_site = 0u;
     uint32_t fail_range = 0u;
@@ -4280,6 +4281,11 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
                 set->Pages[set->Count - 1u].Write = FALSE;
                 fail_site = 10u; fail_range = i; fail_detail = va;
                 status = STATUS_INTEGER_OVERFLOW; goto Fail;
+            }
+            if (i >= read_count && noted != allocation)
+            {
+                noted = allocation;
+                AgxwDisplayNotePrimaryDraw(allocation);
             }
         }
 #ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES

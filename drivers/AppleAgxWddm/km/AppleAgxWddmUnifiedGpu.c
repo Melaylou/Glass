@@ -31,6 +31,9 @@
 #include "agxw_agx3_pmc.h"
 #if APPLE_DISPLAY_DIRECT_SESSION
 #include "AppleDisplayDirectSessionPlatform.h"
+
+/* AppleAgxWddmUnified.c */
+BOOLEAN AgxwUnifiedReadPowerTable(uint32_t ChipId, struct agxw_g14v27_opp_table *Table);
 #endif
 
 #define AGXW_G17_TAG 'B71G'
@@ -1587,6 +1590,8 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
                              : (is_j313_pinned
                                     ? AGXW_G17_WINDOWS
                                     : (is_single_asc ? 2u : AGXW_G17_WINDOWS));
+    BOOLEAN is_t600x = P->config.is_g14_v27_2 != 0u &&
+                       agxw_g14v27_is_t600x(P->config.chip_id) != 0u;
 
     for (uint32_t w = 0; w < win_count; w++)
     {
@@ -1625,6 +1630,12 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
             base = P->resources.base[w];
             size = P->resources.size[w];
         }
+        /* _CRS lists only the first 1 MiB of the T600x register block; the identity, core mask
+         * and fender registers the boot core reads sit at +0xd00000. */
+        if (is_t600x && w == AGXW_G17_WINDOW_SGX &&
+            base == agxw_g14v27_chip_lookup(P->config.chip_id)->sgx_base &&
+            size < G14V27_T600X_SGX_BYTES)
+            size = G14V27_T600X_SGX_BYTES;
         pa.QuadPart = (LONGLONG)base;
         P->windows[w] = (PUCHAR)MmMapIoSpaceEx(pa, (SIZE_T)size,
                                                PAGE_READWRITE | PAGE_NOCACHE);
@@ -1632,6 +1643,7 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
             return STATUS_INSUFFICIENT_RESOURCES;
         P->window_lengths[w] = (SIZE_T)size;
     }
+    AgxwG17PersistLive(P, 10u);
     /* Map handoff/ttbs/pagetables/shared_l2: WB cacheable on coherent G17/G15C,
      * Write-Combine on non-coherent J313 (T8103) so CPU reads of firmware-written
      * HANDOFF_MAGIC_FW and PAGETABLES L1[2] never hit stale cache lines. */
@@ -1648,6 +1660,7 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
         if (g->cpu == NULL)
             return STATUS_INSUFFICIENT_RESOURCES;
     }
+    AgxwG17PersistLive(P, 11u);
     /* The job checks queue registration in the GFX DATA segment: read only and
      * uncached, so no stale line can hide a firmware update (spec 2.6). The
      * startup core itself never dereferences DATA. */
@@ -1668,11 +1681,14 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
     }
     /* macOS 27.2 vs 27.3 detection: briefly map gfx-text read-only whenever
      * supplied to inspect the +0x200 image-info header RTKit version
-     * (3514.41 vs 3514.60+). */
-    if (P->config.g15c_text.physical != 0u &&
+     * (3514.41 vs 3514.60+). Not on T600x: Aura hands only 27.2 over there, Linux never reads
+     * the text on these chips, and the first start on T6001 stopped the machine at or before
+     * this read. */
+    if (!is_t600x && P->config.g15c_text.physical != 0u &&
         P->config.g15c_text.size >= 0x210u && P->config.g15c_text.size <= (16u << 20))
     {
         uint8_t *text_view;
+        AgxwG17PersistLive(P, 12u);
         pa.QuadPart = (LONGLONG)P->config.g15c_text.physical;
         text_view = (uint8_t *)MmMapIoSpaceEx(
             pa, (SIZE_T)P->config.g15c_text.size, PAGE_READONLY | PAGE_NOCACHE);
@@ -1949,8 +1965,10 @@ static VOID AgxwG17Persist(PAGXW_ADAPTER Adapter, const struct agxw_g17_platform
     ZwClose(key);
 }
 
-/* Armed checkpoints: AgxwBootStep (1 admitted, 2 mapped, 3 core entered, 4 inside a
- * core wait) and the trace so far, flushed. Persist overwrites the trace at the end. */
+/* Armed checkpoints: AgxwBootStep (1 admitted; inside the map: 10 windows mapped, 11 regions
+ * mapped, 12 about to read the firmware text; 13 about to read Aura's power table; 2 mapped,
+ * 3 core entered, 4 inside a core wait, 0x100 + stage about to enter that core stage) and the
+ * trace so far, flushed. Persist overwrites the trace at the end. */
 static VOID AgxwG17PersistLive(struct agxw_g17_platform *P, ULONG Step)
 {
     HANDLE key = NULL;
@@ -1976,6 +1994,8 @@ static VOID AgxwG17PersistLive(struct agxw_g17_platform *P, ULONG Step)
             L"AgxwFaultGen",    L"AgxwFaultGeom",
             L"AgxwFaultSlotMeta",
             L"AgxwJobResult",
+            /* Nonzero again only once this start has written its counters. */
+            L"AgxwHwRenderCount",
         };
         ULONG zero = 0u;
         for (ULONG ci = 0u; ci < RTL_NUMBER_OF(kClearFaultScalars); ci++)
@@ -1983,6 +2003,20 @@ static VOID AgxwG17PersistLive(struct agxw_g17_platform *P, ULONG Step)
             RtlInitUnicodeString(&name, kClearFaultScalars[ci]);
             (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &zero, sizeof(zero));
         }
+        RtlInitUnicodeString(&name, L"AgxwFaultRing");
+        (VOID)ZwDeleteValueKey(key, &name);
+        RtlInitUnicodeString(&name, L"AgxwFaultShaders");
+        (VOID)ZwDeleteValueKey(key, &name);
+        RtlInitUnicodeString(&name, L"AgxwFaultInputs");
+        (VOID)ZwDeleteValueKey(key, &name);
+        RtlInitUnicodeString(&name, L"AgxwJobHistory");
+        (VOID)ZwDeleteValueKey(key, &name);
+        RtlInitUnicodeString(&name, L"AgxwJobFailures");
+        (VOID)ZwDeleteValueKey(key, &name);
+        RtlInitUnicodeString(&name, L"AgxwFrameTimes");
+        (VOID)ZwDeleteValueKey(key, &name);
+        RtlInitUnicodeString(&name, L"AgxwDrawRecord");
+        (VOID)ZwDeleteValueKey(key, &name);
     }
     (VOID)ZwFlushKey(key);
     ZwClose(key);
@@ -2467,7 +2501,7 @@ static VOID AgxwG17SessionOps(struct agxw_g17_platform *P, struct agxw_g17_boot_
         AgxwG17Write64, AgxwG17Sleep,  AgxwG17Stall,   AgxwG17Counter,
         AgxwG17Barrier, AgxwG17TlbiAll, AgxwG17AllocDma, AgxwG17TlbiAsid,
         NULL,           NULL,          AgxwG17CleanPoc, AgxwG17Read128,
-        AgxwG17Write128};
+        AgxwG17Write128, NULL};
 
     *Bound = ops;
     Bound->context = P;
@@ -2477,6 +2511,16 @@ static VOID AgxwG17SessionOps(struct agxw_g17_platform *P, struct agxw_g17_boot_
         Bound->rx_pop = AgxwG17RxPop;
         Bound->on_power_state = AgxwG17OnPowerState;
     }
+}
+
+/* The boot core is about to enter Stage: saved first, so a stage that stops the machine is the
+ * last one on disk. */
+static void AgxwG17OnStage(void *Context, uint32_t Stage)
+{
+    struct agxw_g17_platform *p = (struct agxw_g17_platform *)Context;
+
+    if (p != NULL && p == g_AgxwG17Live && KeGetCurrentIrql() == PASSIVE_LEVEL)
+        AgxwG17PersistLive(p, 0x100u + Stage);
 }
 
 static BOOLEAN AgxwG17SessionLowerRoot(struct agxw_g17_platform *P)
@@ -2550,6 +2594,17 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         (p->config.chip_id == 0u || p->config.chip_id == 0x8142u) &&
         AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwPmcFloor", &value))
         p->pmc_floor = value != 0u;
+    if (p->config.is_g14_v27_2 != 0u && agxw_g14v27_is_t600x(p->config.chip_id) != 0u)
+    {
+        AgxwG17PersistLive(p, 13u);
+        if (!AgxwUnifiedReadPowerTable(p->config.chip_id, &p->config.g14_opp))
+        {
+            /* Nothing on the GPU touched yet: refuse rather than run it on another chip's
+             * voltages and power limits. */
+            AgxwG17Persist(Adapter, p, STATUS_DEVICE_CONFIGURATION_ERROR);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+    }
     status = AgxwG17Map(p);
     if (!NT_SUCCESS(status))
     {
@@ -2646,6 +2701,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwJobDoorbellLow", &value))
         p->render_doorbell_low = value;
     AgxwG17SessionOps(p, &bound);
+    bound.on_stage = AgxwG17OnStage;
     AgxwG17SampleCounter(&p->config, bound.counter, bound.context);
     /* Request 0.5 ms timer resolution only across firmware boot waits; runtime
      * completion uses hardware IRQs (AIC 1126/1130) and EX_TIMER_HIGH_RESOLUTION,
@@ -2677,7 +2733,7 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         AgxwG17Write64, AgxwG17Sleep,  AgxwG17Stall,   AgxwG17Counter,
         AgxwG17Barrier, AgxwG17TlbiAll, AgxwG17AllocDma, AgxwG17TlbiAsid,
         NULL,           NULL,          AgxwG17CleanPoc, AgxwG17Read128,
-        AgxwG17Write128};
+        AgxwG17Write128, NULL};
     struct agxw_g17_platform *p;
     struct agxw_g17_boot_ops bound;
     NTSTATUS status;

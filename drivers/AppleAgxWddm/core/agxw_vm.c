@@ -247,6 +247,47 @@ uint32_t agxw_vm_g17_pick_context(uint64_t busy)
     return 0u;
 }
 
+uint32_t agxw_vm_g17_context_acquire(struct agxw_vm_g17_contexts *t, uint64_t process, uint64_t root)
+{
+    uint32_t ctx, pick = 0u;
+
+    if (process == 0u || root == 0u)
+        return 0u;
+    for (ctx = AGXW_VM_G17_FIRST_CONTEXT; ctx <= AGXW_VM_G17_LAST_CONTEXT; ctx++) {
+        if ((t->taken & (UINT64_C(1) << ctx)) == 0u) {
+            if (pick == 0u || t->returned[ctx] < t->returned[pick])
+                pick = ctx;
+        } else if (t->users[ctx] != 0u && t->process[ctx] == process && t->root[ctx] == root) {
+            t->users[ctx]++;
+            return ctx;
+        }
+    }
+    if (pick != 0u) {
+        t->taken |= UINT64_C(1) << pick;
+        t->users[pick] = 1u;
+        t->process[pick] = process;
+        t->root[pick] = root;
+    }
+    return pick;
+}
+
+int agxw_vm_g17_context_leave(struct agxw_vm_g17_contexts *t, uint32_t ctx)
+{
+    if (ctx >= AGXW_VM_CONTEXT_COUNT || t->users[ctx] == 0u)
+        return 0;
+    return --t->users[ctx] == 0u;
+}
+
+void agxw_vm_g17_context_return(struct agxw_vm_g17_contexts *t, uint32_t ctx)
+{
+    if (ctx >= AGXW_VM_CONTEXT_COUNT || t->users[ctx] != 0u)
+        return;
+    t->process[ctx] = 0u;
+    t->root[ctx] = 0u;
+    t->returned[ctx] = ++t->clock;
+    t->taken &= ~(UINT64_C(1) << ctx);
+}
+
 static struct agxw_vm_g17_fence *agxw_vm_g17_fence_at(struct agxw_vm_g17_fence_ring *ring,
                                                       uint32_t i)
 {

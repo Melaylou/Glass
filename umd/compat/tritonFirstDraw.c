@@ -16,7 +16,10 @@
 #include "tritonFdGate.h"
 #include "tritonFirstDraw.h"
 
+/* First match wins. AURAAGX0 is the _HID Mu gives every unified GPU+display
+ * node; a key left by another firmware (NTAS0024) must not answer for it. */
 static const WCHAR *const g_fd_device_keys[] = {
+    L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURAAGX0\\0",
     L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA6030\\0",
     L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA6031\\0",
     L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0",

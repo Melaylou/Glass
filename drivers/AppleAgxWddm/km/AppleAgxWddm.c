@@ -1754,13 +1754,15 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
             const struct asi_dcp_board_config *dcpBoard =
                 AgxwIsJ804UnifiedOwner(adapter)
                     ? &asi_dcp_board_j804
-                    : (AgxwIsJ313UnifiedOwner(adapter)
-                           ? &asi_dcp_board_j313
-                           : (AgxwIsJ514sUnifiedOwner(adapter)
-                                  ? &asi_dcp_board_j514s
-                                  : (AgxwIsJ516cUnifiedOwner(adapter)
-                                         ? &asi_dcp_board_j516c
-                                         : &asi_dcp_board_j813)));
+                    : (AgxwIsT6001UnifiedOwner(adapter)
+                           ? &asi_dcp_board_j316c
+                           : (AgxwIsJ313UnifiedOwner(adapter)
+                                  ? &asi_dcp_board_j313
+                                  : (AgxwIsJ514sUnifiedOwner(adapter)
+                                         ? &asi_dcp_board_j514s
+                                         : (AgxwIsJ516cUnifiedOwner(adapter)
+                                                ? &asi_dcp_board_j516c
+                                                : &asi_dcp_board_j813))));
             status = AppleDisplayDirectIrqPrepareEx(
                 dcpBoard, AgxwUnifiedDcpSyncExec, adapter);
             if (!NT_SUCCESS(status)) {

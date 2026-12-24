@@ -52,19 +52,33 @@
 #define G14V27_TPC_MAX_BYTES (G14V27_TPC_MAX_CHUNKS * CHUNK_4M)
 #define G14V27_TILEMAP_MAX_CHUNKS 4u  /* up to 8 MiB (4 x 2 MiB) per unit */
 #define G14V27_TILEMAP_MAX_BYTES (G14V27_TILEMAP_MAX_CHUNKS * CHUNK_2M)
-#define G14V27_RSCRATCH_BYTES UINT64_C(0x10000) /* 64 KiB per render unit */
+#define G14V27_RSCRATCH_BYTES UINT64_C(0x20000) /* 128 KiB per render unit */
 #define G14V27_COMPUTE_UNITS 8u
 #define G14V27_CPREEMPT_BYTES UINT64_C(0x10000) /* 64 KiB >= 0x7f80 + 0x20 */
 #define G14V27_ORDER_RING 64u
 
-/* Offsets inside each render unit's 64 KiB scratch buffer. */
-#define RSCRATCH_USER_BUF_OFF UINT64_C(0x0000)  /* 0x80 B (single-cluster) */
-#define RSCRATCH_HEAPMETA_OFF UINT64_C(0x1000)  /* 0x200 B */
-#define RSCRATCH_LAYERMETA_OFF UINT64_C(0x1200) /* 0x100 B */
-#define RSCRATCH_PREEMPT1_OFF UINT64_C(0x2000)  /* 0x540 B */
-#define RSCRATCH_PREEMPT2_OFF UINT64_C(0x3000)  /* 0x280 B */
-#define RSCRATCH_PREEMPT3_OFF UINT64_C(0x3800)  /* 0x20 B */
-#define RSCRATCH_AUX_FB_OFF UINT64_C(0x4000)    /* 0x8000 B (32 KiB) */
+/* Offsets inside each render unit's scratch buffer, sized for the largest chip (8 clusters).
+ * As Linux buffer.rs new_scene: with more than one cluster the user buffer is 0x10080 bytes
+ * and each preemption buffer is (clusters + 1) times its single-cluster size. */
+#define G14V27_RSCRATCH_MAX_CLUSTERS 8u
+#define RSCRATCH_PREEMPT_BYTES(one) ((uint64_t)(one) * (G14V27_RSCRATCH_MAX_CLUSTERS + 1u))
+#define RSCRATCH_USER_BUF_OFF UINT64_C(0x00000)  /* 0x10080 B (0x80 B on one cluster) */
+#define RSCRATCH_HEAPMETA_OFF UINT64_C(0x10800)  /* 0x200 B */
+#define RSCRATCH_LAYERMETA_OFF UINT64_C(0x10a00) /* 0x100 B, heap metadata + 0x200 */
+#define RSCRATCH_PREEMPT1_OFF UINT64_C(0x11000)  /* 0x540 B x (clusters + 1) */
+#define RSCRATCH_PREEMPT2_OFF UINT64_C(0x14000)  /* 0x280 B x (clusters + 1) */
+#define RSCRATCH_PREEMPT3_OFF UINT64_C(0x15800)  /* 0x20 B x (clusters + 1) */
+#define RSCRATCH_AUX_FB_OFF UINT64_C(0x18000)    /* 0x8000 B (32 KiB) */
+
+_Static_assert(RSCRATCH_USER_BUF_OFF + 0x10080u <= RSCRATCH_HEAPMETA_OFF, "user buffer fits");
+_Static_assert(RSCRATCH_LAYERMETA_OFF + 0x100u <= RSCRATCH_PREEMPT1_OFF, "metadata fits");
+_Static_assert(RSCRATCH_PREEMPT1_OFF + RSCRATCH_PREEMPT_BYTES(0x540u) <= RSCRATCH_PREEMPT2_OFF,
+               "preemption buffer 1 fits");
+_Static_assert(RSCRATCH_PREEMPT2_OFF + RSCRATCH_PREEMPT_BYTES(0x280u) <= RSCRATCH_PREEMPT3_OFF,
+               "preemption buffer 2 fits");
+_Static_assert(RSCRATCH_PREEMPT3_OFF + RSCRATCH_PREEMPT_BYTES(0x20u) <= RSCRATCH_AUX_FB_OFF,
+               "preemption buffer 3 fits");
+_Static_assert(RSCRATCH_AUX_FB_OFF + 0x8000u <= G14V27_RSCRATCH_BYTES, "aux framebuffer fits");
 
 /* Client-VM VA placements strictly inside [G14V27_DRIVER_START, G14V27_DRIVER_END). */
 #define VA_PB_HEAP(i) (G14V27_DRIVER_START + (uint64_t)(i) * CHUNK_4M)
@@ -72,7 +86,7 @@
     (UINT64_C(0x7f90000000) + (uint64_t)(k) * UINT64_C(0x01000000) + (uint64_t)(c) * CHUNK_4M)
 #define VA_TILEMAP(k, c) \
     (UINT64_C(0x7fa0000000) + (uint64_t)(k) * UINT64_C(0x01000000) + (uint64_t)(c) * CHUNK_2M)
-#define VA_RSCRATCH(k) (UINT64_C(0x7fb0000000) + (uint64_t)(k) * UINT64_C(0x20000))
+#define VA_RSCRATCH(k) (UINT64_C(0x7fb0000000) + (uint64_t)(k) * UINT64_C(0x40000))
 #define VA_CPREEMPT(k) (UINT64_C(0x7fb8000000) + (uint64_t)(k) * UINT64_C(0x80000))
 
 _Static_assert(VA_PB_HEAP(G14V27_PB_MAX_CHUNKS) <= VA_TPC(0, 0),
@@ -81,6 +95,8 @@ _Static_assert(VA_TPC(G14V27_RENDER_UNITS - 1u, G14V27_TPC_MAX_CHUNKS) <= VA_TIL
                "J313 TPC must not overlap tilemap");
 _Static_assert(VA_TILEMAP(G14V27_RENDER_UNITS - 1u, G14V27_TILEMAP_MAX_CHUNKS) <= VA_RSCRATCH(0),
                "J313 tilemap must not overlap render scratch");
+_Static_assert(G14V27_RSCRATCH_BYTES < VA_RSCRATCH(1) - VA_RSCRATCH(0),
+               "render scratches keep an unmapped gap");
 _Static_assert(VA_RSCRATCH(G14V27_RENDER_UNITS) <= VA_CPREEMPT(0),
                "J313 render scratch must not overlap compute preempt");
 _Static_assert(VA_CPREEMPT(G14V27_COMPUTE_UNITS) <= G14V27_DRIVER_END,
@@ -135,6 +151,7 @@ struct g14v27_tile_info {
     uint32_t tilemap_size;
     uint32_t tpc_size;
     uint32_t layermeta_size;
+    uint32_t meta1_blocks; /* G13 clustering metadata blocks, 0 on one cluster */
     uint32_t min_tvb_blocks;
     uint32_t tib_blocks;
     uint32_t samples_log2;
@@ -176,7 +193,9 @@ struct g14v27_inflight_render {
     uint32_t polls;
     uint8_t fs_published;
     uint8_t pad[3];
+    uint32_t history; /* job number, 0 = not recorded */
     uint64_t fs_work[2]; /* pending [own_barrier_va, fs_cmd_va] when pipelined */
+    uint64_t vdm_base;
     uint64_t tag;
     uint64_t since;
 };
@@ -189,7 +208,7 @@ struct g14v27_inflight_compute {
     uint32_t cp_stamp;
     uint32_t cp_target;
     uint32_t polls;
-    uint32_t pad;
+    uint32_t history; /* job number, 0 = not recorded */
     uint64_t cs_base;
     uint64_t cs_end;
     uint64_t tag;
@@ -272,6 +291,10 @@ struct agxw_g14v27_job_state {
 
     /* Cached render command (for command == NULL replay path). */
     struct agxw_g17_render_command cached_render;
+
+    struct agxw_g14v27_job_history *history;
+    struct agxw_g14v27_job_failures *failures;
+    struct agxw_g14v27_job_failure *late_stamp; /* newest unstamped job, still looked after */
 };
 
 /* ---- Low-level helpers ------------------------------------------------------------- */
@@ -375,6 +398,249 @@ static void job_fault(struct agxw_g17_job *job, enum agxw_g17_job_stage stage, i
     job->trace.faulted = 1u;
     if (job->boot != NULL && !job->boot->faulted)
         agxw_g14_v27_2_boot_fault(job->boot, status, detail);
+}
+
+/* ---- Record of the newest jobs ------------------------------------------------------ */
+
+void agxw_g14_v27_2_job_set_history(struct agxw_g17_job *job,
+                                    struct agxw_g14v27_job_history *history,
+                                    struct agxw_g14v27_job_failures *failures)
+{
+    struct agxw_g14v27_job_state *gs =
+        (job != NULL) ? (struct agxw_g14v27_job_state *)job->g14 : NULL;
+    if (gs == NULL || gs->history == history)
+        return;
+    gs->history = history;
+    gs->failures = failures;
+    gs->late_stamp = NULL;
+    if (failures != NULL)
+    {
+        failures->record_bytes = (uint32_t)sizeof(struct agxw_g14v27_job_failure);
+        failures->ticks_per_us = (job->boot != NULL) ? (uint32_t)job->boot->ticks_per_us : 0u;
+    }
+    if (history == NULL)
+        return;
+    history->magic = AGXW_G14V27_HISTORY_MAGIC;
+    history->record_bytes = (uint32_t)sizeof(struct agxw_g14v27_history_job);
+    history->ticks_per_us = (job->boot != NULL) ? (uint32_t)job->boot->ticks_per_us : 0u;
+    history->sessions++;
+    history->renders = 0u;
+    history->computes = 0u;
+    history->prev_kind = 0u;
+    history->prev_ttb0 = 0u;
+}
+
+static struct agxw_g14v27_history_job *history_place(struct agxw_g14v27_job_history *h,
+                                                     uint32_t number)
+{
+    if (h == NULL || number == 0u || number > h->total)
+        return NULL;
+    if (number <= AGXW_G14V27_HISTORY_FIRST)
+        return &h->first[number - 1u];
+    if (h->total - number >= AGXW_G14V27_HISTORY_LAST)
+        return NULL;
+    return &h->last[(number - 1u - AGXW_G14V27_HISTORY_FIRST) % AGXW_G14V27_HISTORY_LAST];
+}
+
+/* Before the job counts as in flight. Returns its number, 0 = not recorded. */
+static uint32_t history_sent(struct agxw_g17_job *job, struct agxw_g14v27_job_state *gs,
+                             uint32_t kind, uint32_t generation, uint64_t tag, uint32_t slot,
+                             int reused, uint64_t detail, uint64_t now)
+{
+    const uint32_t writes = ((struct agxw_g14v27_boot_state *)job->boot->g14)->context_writes;
+    struct agxw_g14v27_job_history *h = gs->history;
+    struct agxw_g14v27_history_job *r;
+    uint8_t flags = 0u;
+
+    if (h == NULL || h->total == UINT32_MAX)
+        return 0u;
+    if (reused)
+        flags |= AGXW_G14V27_JOBF_SLOT_REUSED;
+    if (h->prev_ttb0 != 0u && h->prev_ttb0 != job->vm_ttb[0])
+        flags |= AGXW_G14V27_JOBF_ROOT_CHANGED;
+    if (h->prev_writes != writes)
+        flags |= AGXW_G14V27_JOBF_TTBAT_WRITTEN;
+    if (h->prev_kind == 0u)
+        flags |= AGXW_G14V27_JOBF_FIRST;
+    if (h->prev_kind == AGXW_G14V27_HANG_RENDER)
+        flags |= AGXW_G14V27_JOBF_AFTER_RENDER;
+    if (gs->order_count != 0u)
+        flags |= AGXW_G14V27_JOBF_OVERLAPPED;
+    h->total++;
+    r = history_place(h, h->total);
+    memset(r, 0, sizeof(*r));
+    r->ttb0 = job->vm_ttb[0];
+    r->sent = now;
+    r->detail = detail;
+    r->fence = (uint32_t)tag;
+    r->generation = generation;
+    r->kind = (uint8_t)kind;
+    r->pool_slot = (uint8_t)slot;
+    r->flags = flags;
+    r->renders = (uint16_t)(h->renders < 0xffffu ? h->renders : 0xffffu);
+    r->computes = (uint16_t)(h->computes < 0xffffu ? h->computes : 0xffffu);
+    if (kind == AGXW_G14V27_HANG_RENDER)
+        h->renders++;
+    else
+        h->computes++;
+    h->prev_kind = kind;
+    h->prev_ttb0 = job->vm_ttb[0];
+    h->prev_writes = writes;
+    return h->total;
+}
+
+static void history_done(struct agxw_g17_job *job, struct agxw_g14v27_job_state *gs,
+                         uint32_t number, uint8_t result, uint64_t hw_start, uint64_t hw_end)
+{
+    struct agxw_g14v27_job_history *h = gs->history;
+    struct agxw_g14v27_history_job *r = history_place(h, number);
+    uint32_t kind, bad, before, root;
+
+    if (r == NULL || r->result != AGXW_G14V27_JOB_UNFINISHED)
+        return;
+    r->result = result;
+    r->done = now_counter(job->boot);
+    r->hw_start = hw_start;
+    r->hw_end = hw_end;
+    kind = (r->kind == AGXW_G14V27_HANG_COMPUTE) ? 1u : 0u;
+    if (result == AGXW_G14V27_JOB_DROPPED)
+    {
+        h->dropped[kind]++;
+        return;
+    }
+    bad = (result == AGXW_G14V27_JOB_FAILED) ? 1u : 0u;
+    before = (r->flags & AGXW_G14V27_JOBF_FIRST) != 0u          ? 0u
+             : (r->flags & AGXW_G14V27_JOBF_AFTER_RENDER) != 0u ? 1u
+                                                                : 2u;
+    root = (r->flags & AGXW_G14V27_JOBF_ROOT_CHANGED) != 0u ? 1u : 0u;
+    h->by_previous[kind][bad][before][root]++;
+    h->by_render_since[kind][bad][r->renders != 0u ? 1u : 0u]++;
+    h->by_slot_reused[kind][bad][(r->flags & AGXW_G14V27_JOBF_SLOT_REUSED) != 0u ? 1u : 0u]++;
+}
+
+/* The place for failure number `count` (from 1): the first ones keep theirs. */
+static struct agxw_g14v27_job_failure *failure_place(struct agxw_g14v27_job_failure *first,
+                                                     struct agxw_g14v27_job_failure *last,
+                                                     uint32_t count)
+{
+    if (count <= AGXW_G14V27_FAILURES_KEPT)
+        return &first[count - 1u];
+    return &last[(count - 1u) % AGXW_G14V27_FAILURES_KEPT];
+}
+
+/* The job's record as it is now, and the queues as they are now. */
+static void failure_fill(struct agxw_g17_job *job, struct agxw_g14v27_job_state *gs,
+                         struct agxw_g14v27_job_failure *f, uint32_t number, uint32_t recovery)
+{
+    const struct agxw_g14v27_boot_state *bs =
+        (const struct agxw_g14v27_boot_state *)job->boot->g14;
+    const struct agxw_g14v27_history_job *r = history_place(gs->history, number);
+
+    memset(f, 0, sizeof(*f));
+    if (r != NULL)
+        f->job = *r;
+    f->number = number;
+    f->recovery = recovery;
+    for (uint32_t dm = 0u; dm < 3u; dm++)
+    {
+        const uint32_t slot = bs->queues[dm].event_slot;
+        agxw_g14_v27_2_boot_dm_cursors(job->boot, dm, &f->cursors[dm][0], &f->cursors[dm][1],
+                                       &f->cursors[dm][2]);
+        f->stamps[dm] = agxw_g14_v27_2_boot_read_stamp(job->boot, slot);
+        f->fw_stamps[dm] = agxw_g14_v27_2_boot_read_fw_stamp(job->boot, slot);
+    }
+    f->phase = agxw_g14_v27_2_boot_phase(job->boot);
+}
+
+/* A compute job the GPU retired, finished without its stamp. */
+static void unstamped_done(struct agxw_g17_job *job, struct agxw_g14v27_job_state *gs,
+                           const struct g14v27_inflight_compute *ic)
+{
+    struct agxw_g14v27_job_failures *fs = gs->failures;
+    struct agxw_g14v27_job_failure *f;
+
+    if (fs == NULL || fs->unstamped == UINT32_MAX)
+        return;
+    fs->unstamped++;
+    f = failure_place(fs->unstamped_first, fs->unstamped_last, fs->unstamped);
+    failure_fill(job, gs, f, ic->history, 0u);
+    f->expected[G14V27_DM_COMPUTE] = ic->cp_stamp;
+    gs->late_stamp = f;
+}
+
+/* Did the newest missing stamp come after all? Only that very value counts: a later job's stamp
+ * says nothing about it. */
+static void late_stamp_look(struct agxw_g17_job *job, struct agxw_g14v27_job_state *gs)
+{
+    const struct agxw_g14v27_boot_state *bs =
+        (const struct agxw_g14v27_boot_state *)job->boot->g14;
+    struct agxw_g14v27_job_failure *f = gs->late_stamp;
+
+    if (f == NULL)
+        return;
+    if (agxw_g14_v27_2_boot_read_stamp(job->boot, bs->queues[G14V27_DM_COMPUTE].event_slot) ==
+        f->expected[G14V27_DM_COMPUTE])
+    {
+        f->stamp_seen = now_counter(job->boot);
+        gs->late_stamp = NULL;
+    }
+}
+
+static void failed_job(struct agxw_g17_job *job, struct agxw_g14v27_job_state *gs, uint32_t number,
+                       uint32_t ta, uint32_t fragment, uint32_t compute)
+{
+    struct agxw_g14v27_job_failures *fs = gs->failures;
+    struct agxw_g14v27_job_failure *f;
+
+    if (fs == NULL || fs->failed == UINT32_MAX)
+        return;
+    fs->failed++;
+    f = failure_place(fs->failed_first, fs->failed_last, fs->failed);
+    failure_fill(job, gs, f, number, gs->history->recoveries + 1u);
+    f->expected[G14V27_DM_TILER] = ta;
+    f->expected[G14V27_DM_FRAGMENT] = fragment;
+    f->expected[G14V27_DM_COMPUTE] = compute;
+}
+
+/* Before a recovery touches anything: the oldest job failed, the others go with it. */
+static void history_recovery(struct agxw_g17_job *job, struct agxw_g14v27_job_state *gs)
+{
+    struct agxw_g14v27_job_history *h = gs->history;
+    uint32_t renders = 0u, computes = 0u, i;
+
+    if (h == NULL)
+        return;
+    gs->late_stamp = NULL; /* the recovery writes the stamps itself */
+    for (i = 0u; i < gs->order_count; i++)
+    {
+        const uint32_t oi = (gs->order_head + i) % G14V27_ORDER_RING;
+        const uint8_t result = (i == 0u) ? AGXW_G14V27_JOB_FAILED : AGXW_G14V27_JOB_DROPPED;
+        uint64_t t[4] = {0u, 0u, 0u, 0u};
+
+        if (gs->order_done[oi] != 0u)
+            continue; /* already retired */
+        if (gs->order_is_compute[oi] != 0u && computes < gs->cp_inflight_count)
+        {
+            const struct g14v27_inflight_compute *ic =
+                &gs->cp_inflight[(gs->cp_inflight_head + computes++) % G14V27_COMPUTE_UNITS];
+            agxw_g14_v27_2_pool_read_ts(job->boot, ic->cp_slot, &t[0], &t[1]);
+            history_done(job, gs, ic->history, result, t[0], t[1]);
+            failed_job(job, gs, ic->history, 0u, 0u, ic->cp_stamp);
+        }
+        else if (gs->order_is_compute[oi] == 0u && renders < gs->inflight_count)
+        {
+            const struct g14v27_inflight_render *ir =
+                &gs->inflight[(gs->inflight_head + renders++) % G14V27_RENDER_MAX_INFLIGHT];
+            agxw_g14_v27_2_pool_read_ts(job->boot, ir->ta_slot, &t[0], &t[1]);
+            agxw_g14_v27_2_pool_read_ts(job->boot, ir->fs_slot, &t[2], &t[3]);
+            history_done(job, gs, ir->history, result, t[0], t[3]);
+            failed_job(job, gs, ir->history, ir->ta_stamp, ir->fs_stamp, 0u);
+        }
+    }
+    h->recoveries++;
+    h->renders = 0u;
+    h->computes = 0u;
+    h->prev_kind = 0u;
 }
 
 /* ---- Allocation & client-VM mapping helpers ---------------------------------------- */
@@ -539,6 +805,30 @@ static void write_render_info(struct agxw_g17_boot *b, struct agxw_g14v27_job_st
     mem_barrier(b);
 }
 
+/* The next render binds the buffer slot again (InitBuffer Rebuild). */
+static void pb_unbind(struct agxw_g17_job *job, struct agxw_g14v27_job_state *gs)
+{
+    write_render_info(job->boot, gs);
+    gs->pb_initialized = 0u;
+    gs->pb_published_blocks = 0u;
+}
+
+/* The address space of the next jobs. All of them share buffer slot 0, so a change is the case
+ * Linux calls a buffer slot that changed hands (g14_v27_2_render.rs prepare): bind it again. */
+static void job_set_vm(struct agxw_g17_job *job, struct agxw_g14v27_job_state *gs,
+                       const struct agxw_g17_job_vm *vm)
+{
+    if (job->context != vm->context || job->vm_ttb[0] != vm->ttb0)
+        pb_unbind(job, gs);
+    job->vm = vm->mapper;
+    job->context = vm->context;
+    job->vm_ttb[0] = vm->ttb0;
+    job->vm_ttb[1] = vm->ttb1;
+    job->trace.context_id = vm->context;
+    job->trace.ttbat[0] = vm->ttb0;
+    job->trace.ttbat[1] = vm->ttb1;
+}
+
 static int pb_grow_chunks(struct agxw_g17_job *job, struct agxw_g14v27_job_state *gs,
                           uint32_t target_chunks)
 {
@@ -701,6 +991,12 @@ static int g14v27_compute_tiling(const struct agxw_g17_render_command *r,
     out->tilemap_size = (uint32_t)tm_bytes;
     out->tpc_size = (uint32_t)tpc_bytes;
     out->layermeta_size = (layers > 1u) ? 0x100u : 0u;
+    /* Linux get_tiling_params: ceil(align(tiles_x, 2) * align(tiles_y, 4) * utiles per tile /
+     * 0x1980) per layer with more than one cluster. */
+    out->meta1_blocks =
+        (clusters > 1u)
+            ? div_ceil32(align_up32(tiles_x, 2u) * align_up32(tiles_y, 4u) * upt, 0x1980u) * layers
+            : 0u;
     out->min_tvb_blocks = min_tvb;
     out->tib_blocks = tib_blocks;
     out->samples_log2 = samples_log2;
@@ -1270,7 +1566,7 @@ static void encode_g13_vertex(uint8_t *cmd, uint8_t *stream, uint64_t cmd_va, ui
         st64(cmd, G14V27_VTX_G13_VDM_BASE, r->vdm_base);
         st32(cmd, G14V27_VTX_G13_TILING_CONTROL, tile_ctl);
         st64(cmd, G14V27_VTX_G13_USC_EXEC_BASE_TA, usc_base);
-        st64(cmd, G14V27_VTX_G13_UNK_F0, 0x1cu);
+        st64(cmd, G14V27_VTX_G13_UNK_F0, 0x1cu + (uint64_t)align_up32(tile->meta1_blocks, 4u));
         st64(cmd, G14V27_VTX_G13_UNK_F8, 0x8c60u);
         st32(cmd, G14V27_VTX_G13_HELPER_PROGRAM, r->vertex_helper.binary);
         st64(cmd, G14V27_VTX_G13_HELPER_ARG, r->vertex_helper.data);
@@ -2190,6 +2486,7 @@ int agxw_g14_v27_2_job_submit(struct agxw_g17_job *job, const void *command, siz
     struct agxw_g17_render_command cmd;
     struct g14v27_tile_info tile;
     uint32_t unit, slots[2], buf_op, ta_stamp, fs_stamp, ta_target = 0u, fs_target = 0u;
+    int slot_reused;
     uint8_t *ta_cmd_cpu, *ta_stream_cpu, *fs_cmd_cpu, *fs_stream_cpu;
     uint64_t ta_cmd_va, ta_stream_va, ta_track_va, ta_ts_va;
     uint64_t fs_cmd_va, fs_stream_va, fs_track_va, fs_ts_va;
@@ -2328,6 +2625,8 @@ int agxw_g14_v27_2_job_submit(struct agxw_g17_job *job, const void *command, siz
         return AGXW_G17_JOB_ERR_FIRMWARE;
     }
 
+    slot_reused = (bs->pool.used_mask &
+                   ((UINT64_C(1) << slots[0]) | (UINT64_C(1) << slots[1]))) != 0u;
     agxw_g14_v27_2_pool_mark_published(job->boot, slots[0]);
     agxw_g14_v27_2_pool_mark_published(job->boot, slots[1]);
 
@@ -2385,6 +2684,13 @@ int agxw_g14_v27_2_job_submit(struct agxw_g17_job *job, const void *command, siz
         ir->fs_published = 1u;
         ir->fs_work[0] = fs_work[0];
         ir->fs_work[1] = fs_work[1];
+        ir->vdm_base = cmd.vdm_base;
+        ir->history = history_sent(job, gs, AGXW_G14V27_HANG_RENDER, gen, tag, slots[0],
+                                   slot_reused,
+                                   ((uint64_t)cmd.width << 32) |
+                                       ((uint64_t)(cmd.height & 0xffffu) << 16) |
+                                       (cmd.layers & 0xffffu),
+                                   now);
         ir->polls = 0u;
         ir->tag = tag;
         ir->since = now;
@@ -2438,6 +2744,7 @@ int agxw_g14_v27_2_job_submit_compute(struct agxw_g17_job *job, const void *payl
     struct agxw_g14v27_compute_desc desc;
     struct g14v27_compute_unit *cu;
     uint32_t unit, slots[2], cp_stamp, cp_target = 0u;
+    int slot_reused;
     uint8_t *cmd_cpu, *stream_cpu;
     uint64_t cmd_va, stream_va, track_va, ts_va;
     int st;
@@ -2472,6 +2779,7 @@ int agxw_g14_v27_2_job_submit_compute(struct agxw_g17_job *job, const void *payl
     if (!cu->scrubbed || (cu->last_ttb0 != 0u && cu->last_ttb0 != job->vm_ttb[0]))
         scrub_compute_unit(job->boot, cu);
 
+    late_stamp_look(job, gs);
     bs->queues[G14V27_DM_COMPUTE].stamp_cur += G14V27_STAMP_STEP;
     cp_stamp = bs->queues[G14V27_DM_COMPUTE].stamp_cur;
 
@@ -2521,6 +2829,7 @@ int agxw_g14_v27_2_job_submit_compute(struct agxw_g17_job *job, const void *payl
         return AGXW_G17_JOB_ERR_BUSY;
     }
 
+    slot_reused = (bs->pool.used_mask & (UINT64_C(1) << slots[0])) != 0u;
     agxw_g14_v27_2_pool_mark_published(job->boot, slots[0]);
 
     st = agxw_g14_v27_2_boot_kick_dm(job->boot, G14V27_DM_COMPUTE);
@@ -2548,6 +2857,8 @@ int agxw_g14_v27_2_job_submit_compute(struct agxw_g17_job *job, const void *payl
         ic->cp_target = cp_target;
         ic->polls = 0u;
         ic->cs_base = cmd.control_stream_base;
+        ic->history = history_sent(job, gs, AGXW_G14V27_HANG_COMPUTE, gen, tag, slots[0],
+                                   slot_reused, cmd.control_stream_base, now);
         ic->cs_end = cmd.control_stream_end;
         ic->tag = tag;
         ic->since = now;
@@ -2619,6 +2930,7 @@ static void retire_ready_engines(struct agxw_g17_job *job, struct agxw_g14v27_jo
             te->gen = ir->generation;
             agxw_g14_v27_2_pool_read_ts(job->boot, ir->ta_slot, &te->ts[0], &te->ts[1]);
             agxw_g14_v27_2_pool_read_ts(job->boot, ir->fs_slot, &te->ts[2], &te->ts[3]);
+            history_done(job, gs, ir->history, AGXW_G14V27_JOB_PASSED, te->ts[0], te->ts[3]);
         }
 
         agxw_g14_v27_2_pool_retire_slot(job->boot, ir->ta_slot);
@@ -2642,19 +2954,24 @@ static void retire_ready_engines(struct agxw_g17_job *job, struct agxw_g14v27_jo
         gs->inflight_count--;
     }
 
-    /* 2. Retire completed computes. */
+    /* 2. Retire completed computes. As Linux (g14_v27_2.rs service_locked): the retired position
+     * alone finishes them. The firmware's reports and the recovery phase were read before this. */
     while (gs->cp_inflight_count > 0u)
     {
         struct g14v27_inflight_compute *ic = &gs->cp_inflight[gs->cp_inflight_head];
-        uint32_t cp_cur = agxw_g14_v27_2_boot_read_stamp(job->boot, cp_slot);
-        if (!agxw_g14_v27_2_boot_dm_retired(job->boot, G14V27_DM_COMPUTE, ic->cp_target) ||
-            !stamp_reached(cp_cur, ic->cp_stamp))
+        int stamped;
+        if (!agxw_g14_v27_2_boot_dm_retired(job->boot, G14V27_DM_COMPUTE, ic->cp_target))
             break;
+        mem_barrier(job->boot); /* the stamp is written before the position */
+        stamped = stamp_reached(agxw_g14_v27_2_boot_read_stamp(job->boot, cp_slot), ic->cp_stamp);
 
         {
             struct g14v27_cp_ts_entry *te = &gs->cp_ts_cache[ic->generation & 63u];
             te->gen = ic->generation;
             agxw_g14_v27_2_pool_read_ts(job->boot, ic->cp_slot, &te->ts[0], &te->ts[1]);
+            history_done(job, gs, ic->history, AGXW_G14V27_JOB_PASSED, te->ts[0], te->ts[1]);
+            if (!stamped)
+                unstamped_done(job, gs, ic);
         }
 
         agxw_g14_v27_2_pool_retire_slot(job->boot, ic->cp_slot);
@@ -2687,6 +3004,7 @@ int agxw_g14_v27_2_job_service(struct agxw_g17_job *job, uint64_t *tag)
         return AGXW_G17_JOB_ERR_FIRMWARE;
     }
 
+    late_stamp_look(job, gs);
     if (gs->order_count == 0u || job->inflight_generation == 0u)
         return AGXW_G17_JOB_SERVICE_IDLE;
 
@@ -2866,6 +3184,8 @@ int agxw_g14_v27_2_job_recover(struct agxw_g17_job *job)
         d->entry_compute_inflight = gs->cp_inflight_count;
     }
 
+    history_recovery(job, gs);
+
     /* 1. Phase 1 -> 2 -> 3 -> 0 firmware recovery handshake. */
     st = agxw_g14_v27_2_boot_recover(job->boot, gs->order_count != 0u ? 1 : 0,
                                      g14v27_job_on_phase1, job);
@@ -2954,11 +3274,10 @@ int agxw_g14_v27_2_job_recover(struct agxw_g17_job *job)
         agxw_g14_v27_2_pool_retire_slot(job->boot, gs->cp_inflight[idx].cp_slot);
     }
     agxw_g14_v27_2_pool_acknowledge(job->boot);
+    agxw_g14_v27_2_pool_forget_unacked(job->boot);
 
     /* Re-initialize render_info cleanly so next render emits InitBuffer Rebuild (type 6). */
-    write_render_info(job->boot, gs);
-    gs->pb_initialized = 0u;
-    gs->pb_published_blocks = 0u;
+    pb_unbind(job, gs);
 
     for (uint32_t k = 0u; k < G14V27_RENDER_UNITS; k++)
     {
@@ -3061,13 +3380,7 @@ int agxw_g14_v27_2_job_retirement_proven(struct agxw_g17_job *job)
         if (!stamp_reached(ta, gs->last_ta_stamp) || !stamp_reached(fs, gs->last_fs_stamp))
             return 0;
     }
-    if (gs->compute_ordinal != 0u)
-    {
-        uint32_t cp =
-            agxw_g14_v27_2_boot_read_stamp(job->boot, bs->queues[G14V27_DM_COMPUTE].event_slot);
-        if (!stamp_reached(cp, gs->last_cp_stamp))
-            return 0;
-    }
+    /* Computes: the drained queue above is the proof, as for finishing one. */
     return 1;
 }
 
@@ -3113,22 +3426,14 @@ int agxw_g14_v27_2_job_compute_generation_retired_proven(struct agxw_g17_job *jo
 int agxw_g14_v27_2_job_can_pipeline(const struct agxw_g17_job *job, const void *command,
                                     size_t bytes)
 {
-    const struct agxw_g14v27_job_state *gs =
-        (job != NULL) ? (const struct agxw_g14v27_job_state *)job->g14 : NULL;
-    uint32_t limit;
+    (void)job;
     (void)command;
     (void)bytes;
-    if (job == NULL || gs == NULL || !job->published || job->faulted || job->boot == NULL ||
-        !job->boot->running || job->boot->faulted)
-        return 0;
-    limit = (job->ops.max_inflight != 0u && job->ops.max_inflight < G14V27_RENDER_MAX_INFLIGHT)
-                ? job->ops.max_inflight
-                : G14V27_RENDER_MAX_INFLIGHT;
-    /* Pipeline up to 2 renders when no compute is in flight and PB is initialized & stable. */
-    return gs->pb_initialized != 0u && gs->pb_blocks == gs->pb_published_blocks &&
-           gs->cp_inflight_count == 0u && gs->order_count > 0u &&
-           gs->order_count < G14V27_ORDER_RING && gs->inflight_count < limit &&
-           gs->draw_ordinal < 0x00fffeffu;
+    /* One render at a time. Linux overlaps two only on one queue, once the first tiler is done,
+     * with the second fragment held back and the command's fragment barriers set (g14_v27_2.rs
+     * pump, publish_render). None of that is checked here, and the only overlapped render on
+     * record never finished. */
+    return 0;
 }
 
 int agxw_g14_v27_2_job_can_pipeline_compute_cmd(const struct agxw_g17_job *job, const void *payload,
@@ -3144,7 +3449,7 @@ int agxw_g14_v27_2_job_can_pipeline_compute_cmd(const struct agxw_g17_job *job, 
     /* Serialize compute against active renders; pipeline compute-to-compute on CP queue. */
     return gs->inflight_count == 0u && gs->order_count > 0u &&
            gs->order_count < G14V27_ORDER_RING && gs->cp_inflight_count < G14V27_COMPUTE_UNITS &&
-           gs->compute_ordinal < 0x00fffeffu;
+           gs->compute_ordinal < 0x00fffeffu && agxw_g14_v27_2_pool_may_add(job->boot);
 }
 
 int agxw_g14_v27_2_job_can_pipeline_compute(const struct agxw_g17_job *job)
@@ -3170,7 +3475,8 @@ int agxw_g14_v27_2_job_needs_settle(const struct agxw_g17_job *job)
             const struct g14v27_inflight_compute *ic = &gs->cp_inflight[gs->cp_inflight_head];
             uint32_t cur = agxw_g14_v27_2_boot_read_stamp(
                 job->boot, bs->queues[G14V27_DM_COMPUTE].event_slot);
-            if (stamp_reached(cur, ic->cp_stamp))
+            if (stamp_reached(cur, ic->cp_stamp) ||
+                agxw_g14_v27_2_boot_dm_retired(job->boot, G14V27_DM_COMPUTE, ic->cp_target))
                 return 1;
         }
     }
@@ -3201,7 +3507,9 @@ int agxw_g14_v27_2_job_tail_needs_settle(const struct agxw_g17_job *job)
         uint32_t tail = (gs->cp_inflight_head + gs->cp_inflight_count - 1u) % G14V27_COMPUTE_UNITS;
         uint32_t cur =
             agxw_g14_v27_2_boot_read_stamp(job->boot, bs->queues[G14V27_DM_COMPUTE].event_slot);
-        if (stamp_reached(cur, gs->cp_inflight[tail].cp_stamp))
+        if (stamp_reached(cur, gs->cp_inflight[tail].cp_stamp) ||
+            agxw_g14_v27_2_boot_dm_retired(job->boot, G14V27_DM_COMPUTE,
+                                           gs->cp_inflight[tail].cp_target))
             return 1;
     }
     else if (gs->last_submitted_is_compute == 0u && gs->inflight_count > 0u)
@@ -3318,7 +3626,8 @@ int agxw_g14_v27_2_job_rebind_ex(struct agxw_g17_job *job, const struct agxw_g17
     int allow_aliased = (flags & AGXW_G17_JOB_REBIND_ALLOW_ALIASED) != 0u;
     int st;
 
-    if (job == NULL || gs == NULL || vm == NULL || vm->mapper == NULL || vm->context != job->context)
+    if (job == NULL || gs == NULL || vm == NULL || vm->mapper == NULL || vm->context == 0u ||
+        (vm->ttb0 >> 48) != vm->context || (vm->ttb1 >> 48) != vm->context)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     if (!agxw_g14_v27_2_job_handoff_ready(job))
         return AGXW_G17_JOB_ERR_STATE;
@@ -3336,11 +3645,7 @@ int agxw_g14_v27_2_job_rebind_ex(struct agxw_g17_job *job, const struct agxw_g17
     }
     agxw_kernel_uat_batch_end(vm->mapper);
 
-    job->vm = vm->mapper;
-    job->vm_ttb[0] = vm->ttb0;
-    job->vm_ttb[1] = vm->ttb1;
-    job->trace.ttbat[0] = vm->ttb0;
-    job->trace.ttbat[1] = vm->ttb1;
+    job_set_vm(job, gs, vm);
     job->handoffs++;
     job->needs_command = 1u;
     job->scrubbed = 0u;
@@ -3356,7 +3661,8 @@ int agxw_g14_v27_2_job_handoff_fast(struct agxw_g17_job *job, const struct agxw_
         (job != NULL) ? (struct agxw_g14v27_job_state *)job->g14 : NULL;
     int mapped_extra = 0;
 
-    if (job == NULL || gs == NULL || vm == NULL || vm->mapper == NULL || vm->context != job->context)
+    if (job == NULL || gs == NULL || vm == NULL || vm->mapper == NULL || vm->context == 0u ||
+        (vm->ttb0 >> 48) != vm->context || (vm->ttb1 >> 48) != vm->context)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     if (!agxw_g14_v27_2_job_handoff_ready(job))
         return AGXW_G17_JOB_ERR_STATE;
@@ -3385,11 +3691,7 @@ int agxw_g14_v27_2_job_handoff_fast(struct agxw_g17_job *job, const struct agxw_
         }
     }
 
-    job->vm = vm->mapper;
-    job->vm_ttb[0] = vm->ttb0;
-    job->vm_ttb[1] = vm->ttb1;
-    job->trace.ttbat[0] = vm->ttb0;
-    job->trace.ttbat[1] = vm->ttb1;
+    job_set_vm(job, gs, vm);
     job->handoffs++;
     job->needs_command = 1u;
     job->scrubbed = 0u;
@@ -3456,6 +3758,176 @@ void agxw_g14_v27_2_job_stall_progress(struct agxw_g17_job *job, int snapshot_tr
                                      ? gs->inflight[gs->inflight_head].fs_stamp
                                      : gs->last_fs_stamp);
     out->signalled = job->boot->signalled[0];
+}
+
+void agxw_g14_v27_2_job_hang_evidence(const struct agxw_g17_job *job,
+                                      struct agxw_g14v27_hang_evidence *out)
+{
+    const struct agxw_g14v27_job_state *gs =
+        (job != NULL) ? (const struct agxw_g14v27_job_state *)job->g14 : NULL;
+    const struct agxw_g14v27_boot_state *bs;
+
+    if (out == NULL)
+        return;
+    memset(out, 0, sizeof(*out));
+    if (gs == NULL || job->boot == NULL || job->boot->g14 == NULL)
+        return;
+    bs = (const struct agxw_g14v27_boot_state *)job->boot->g14;
+    for (uint32_t dm = 0u; dm < 3u; dm++)
+    {
+        agxw_g14_v27_2_boot_dm_cursors(job->boot, dm, &out->cursors[dm][0], &out->cursors[dm][1],
+                                       &out->cursors[dm][2]);
+        out->stamps[dm] = agxw_g14_v27_2_boot_read_stamp(job->boot, bs->queues[dm].event_slot);
+    }
+    out->phase = agxw_g14_v27_2_boot_phase(job->boot);
+    out->abandoned = bs->recover_diag.abandoned_stamp_drains;
+    out->orders = gs->order_count;
+    out->renders = gs->inflight_count;
+    out->computes = gs->cp_inflight_count;
+    if (gs->inflight_count != 0u)
+    {
+        const struct g14v27_inflight_render *ir = &gs->inflight[gs->inflight_head];
+        out->expected[G14V27_DM_TILER] = ir->ta_stamp;
+        out->expected[G14V27_DM_FRAGMENT] = ir->fs_stamp;
+    }
+    if (gs->cp_inflight_count != 0u)
+        out->expected[G14V27_DM_COMPUTE] = gs->cp_inflight[gs->cp_inflight_head].cp_stamp;
+    if (gs->order_count == 0u)
+        return;
+    if (gs->order_is_compute[gs->order_head] != 0u && gs->cp_inflight_count != 0u)
+    {
+        out->kind = AGXW_G14V27_HANG_COMPUTE;
+        out->generation = gs->cp_inflight[gs->cp_inflight_head].generation;
+        out->stream_base = gs->cp_inflight[gs->cp_inflight_head].cs_base;
+        out->stream_end = gs->cp_inflight[gs->cp_inflight_head].cs_end;
+    }
+    else if (gs->order_is_compute[gs->order_head] == 0u && gs->inflight_count != 0u)
+    {
+        out->kind = AGXW_G14V27_HANG_RENDER;
+        out->generation = gs->inflight[gs->inflight_head].generation;
+        out->stream_base = gs->inflight[gs->inflight_head].vdm_base;
+    }
+}
+
+uint64_t agxw_g14_v27_2_job_usc_base(const struct agxw_g17_job *job)
+{
+    const struct agxw_g14v27_job_state *gs =
+        (job != NULL) ? (const struct agxw_g14v27_job_state *)job->g14 : NULL;
+    return (gs != NULL && gs->usc_base != 0u) ? gs->usc_base : G14V27_DEFAULT_USC_BASE;
+}
+
+uint32_t agxw_g14_v27_2_cdm_pipelines(const uint8_t *stream, uint32_t bytes, uint32_t *offsets,
+                                      uint32_t cap)
+{
+    uint32_t at = 0u, seen = 0u;
+
+    while (stream != NULL && bytes - at >= 4u)
+    {
+        uint32_t word, pipeline, mode, size;
+
+        memcpy(&word, stream + at, 4u);
+        if ((word >> 29) == 3u) /* barrier */
+        {
+            at += 4u;
+            continue;
+        }
+        if ((word >> 29) != 0u) /* link, terminate, return, unknown */
+            break;
+        /* Launch: word 0, word 1, then the global size (mode 0) or an indirect address, then
+         * the local size unless the indirect buffer holds it (mode 2). */
+        mode = (word >> 27) & 3u;
+        if (mode == 3u)
+            break;
+        size = (mode == 0u) ? 32u : (mode == 1u) ? 28u : 16u;
+        if (bytes - at < size)
+            break;
+        memcpy(&pipeline, stream + at + 4u, 4u);
+        if (seen < cap)
+            offsets[seen] = pipeline & ~UINT32_C(63);
+        seen++;
+        at += size;
+    }
+    return seen;
+}
+
+/* Bytes of the USC word with this tag, 0 if unknown. */
+static uint32_t usc_word_bytes(uint8_t tag)
+{
+    switch (tag)
+    {
+    case 0x0du: /* shader: the program offset in the last 4 of 6 bytes */
+        return 6u;
+    case 0x1du: /* uniform */
+    case 0x3du: /* uniform high */
+    case 0x9du: /* sampler */
+    case 0xddu: /* texture */
+    case 0x38u: /* preshader: its offset in the last 4 of 8 bytes, ends the list */
+        return 8u;
+    case 0x4du: /* shared */
+    case 0x8du: /* registers */
+    case 0x58u: /* fragment properties */
+        return 4u;
+    case 0x88u: /* no preshader, ends the list */
+        return 2u;
+    default:
+        return 0u;
+    }
+}
+
+uint32_t agxw_g14_v27_2_usc_code(const uint8_t *pipeline, uint32_t bytes, uint32_t code[2])
+{
+    uint32_t at = 0u;
+
+    code[0] = 0u;
+    code[1] = 0u;
+    while (pipeline != NULL && at < bytes)
+    {
+        const uint8_t tag = pipeline[at];
+        const uint32_t size = usc_word_bytes(tag);
+
+        if (size == 0u || bytes - at < size)
+            return 0u;
+        if (tag == 0x0du)
+            memcpy(&code[0], pipeline + at + 2u, 4u);
+        if (tag == 0x38u)
+            memcpy(&code[1], pipeline + at + 4u, 4u);
+        if (tag == 0x38u || tag == 0x88u)
+            return 1u;
+        at += size;
+    }
+    return 0u;
+}
+
+uint32_t agxw_g14_v27_2_usc_inputs(const uint8_t *pipeline, uint32_t bytes, uint64_t *words,
+                                   uint32_t cap)
+{
+    uint32_t at = 0u, seen = 0u;
+
+    while (pipeline != NULL && at < bytes)
+    {
+        const uint8_t tag = pipeline[at];
+        const uint32_t size = usc_word_bytes(tag);
+
+        if (size == 0u || bytes - at < size || tag == 0x38u || tag == 0x88u)
+            break;
+        if (tag == 0x1du || tag == 0x3du || tag == 0x9du || tag == 0xddu)
+        {
+            if (seen < cap)
+                memcpy(&words[seen], pipeline + at, 8u);
+            seen++;
+        }
+        at += size;
+    }
+    return seen;
+}
+
+uint64_t agxw_g14_v27_2_usc_address(uint64_t word)
+{
+    const uint8_t tag = (uint8_t)word;
+
+    /* Uniform: 38 bits from bit 26, in 4 bytes. Texture, sampler: 36 bits from 27, in 8 bytes. */
+    return tag == 0x1du || tag == 0x3du ? (word >> 26) << 2
+                                        : ((word >> 27) & UINT64_C(0xfffffffff)) << 3;
 }
 
 uint32_t agxw_g14_v27_2_job_copy_fault_work_regs(const struct agxw_g17_job *job, uint8_t *dst,

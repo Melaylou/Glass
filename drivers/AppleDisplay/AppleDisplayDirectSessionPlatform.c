@@ -835,7 +835,7 @@ static int J813sInvalidateStream(void *Opaque, uint32_t Stream, uint32_t Sid)
         struct ntasi_dart_t8110_handoff_mmio_io Timed = *Io;
 
         Timed.read32 = J813sDartReadStalled;
-        Status = Board->dart_t8020
+        Status = (Board->dart_t8020 || Board->dart_t6000)
                      ? ntasi_dart_t8020_handoff_invalidate(
                            &Timed, Sid, J813S_RANGE_POLLS, &Reads)
                      : ntasi_dart_t8110_handoff_invalidate(
@@ -911,11 +911,11 @@ static int J813sDartErrors(void *Opaque, struct asi_direct_dart_snapshot *Snap)
         C->Board != NULL ? C->Board : &asi_dcp_board_j813;
     uint32_t Disp0Params3 = 0, DcpParams3 = 0;
 
-    if (Board->dart_t8020) {
+    if (Board->dart_t8020 || Board->dart_t6000) {
         uint32_t Disp0Err = 0, DcpErr = 0;
 
-        /* T8020 fault registers (+0x40/+0x50/+0x54/+0x60). Never read T8110's
-         * +0x100 here: on T8020 that offset is TCR[0] (TRANSLATE_ENABLE). */
+        /* T8020/T6000 fault registers (+0x40/+0x50/+0x54/+0x60). Never read T8110's
+         * +0x100 here: on T8020/T6000 that offset is TCR[0] (TRANSLATE_ENABLE). */
         if (J813sDartRead32(&C->Disp0Dart, NTASI_DART_T8020_HANDOFF_ERROR_OFFSET,
                             &Disp0Err) != 0 ||
             J813sDartRead32(&C->Disp0Dart,
@@ -1209,6 +1209,67 @@ static BOOLEAN J813sReadS2rEnableFlag(VOID)
         return Val != 0u;
     }
     return TRUE;
+}
+
+static uint8_t J813sReadOptInDword(PCWSTR ValueName, ULONG *RawValueOut)
+{
+    UNICODE_STRING Name;
+    HANDLE Key = NULL;
+    UCHAR Buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    PKEY_VALUE_PARTIAL_INFORMATION Info = (PKEY_VALUE_PARTIAL_INFORMATION)Buf;
+    ULONG Bytes = 0;
+    NTSTATUS Status;
+    ULONG Val = 0;
+    int Present = 0;
+    int TypeIsDword = 0;
+
+    if (RawValueOut != NULL)
+        *RawValueOut = 0u;
+    if (ValueName == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return 0u;
+    Status = J813sOpenParamsKey(KEY_QUERY_VALUE, &Key);
+    if (!NT_SUCCESS(Status))
+        return 0u;
+    RtlInitUnicodeString(&Name, ValueName);
+    Status = ZwQueryValueKey(Key, &Name, KeyValuePartialInformation, Buf,
+                             sizeof(Buf), &Bytes);
+    ZwClose(Key);
+    if (NT_SUCCESS(Status)) {
+        Present = 1;
+        if (Info->Type == REG_DWORD && Info->DataLength == sizeof(ULONG)) {
+            TypeIsDword = 1;
+            RtlCopyMemory(&Val, Info->Data, sizeof(ULONG));
+            if (RawValueOut != NULL)
+                *RawValueOut = Val;
+        }
+    }
+    return asi_direct_opt_in_dword(Present, TypeIsDword, Val);
+}
+
+static VOID J813sWriteJ316cModeRecord(const struct asi_direct_session *Session,
+                                      ULONG Raw120, ULONG RawHdr)
+{
+    HANDLE Key = NULL;
+    static const PCWSTR Names[4] = {
+        L"J316cRequested120Hz", L"J316cRequestedHdr",
+        L"J316cActiveRefreshHz", L"J316cActiveHdr",
+    };
+    ULONG Vals[4];
+
+    if (Session == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    Vals[0] = Raw120;
+    Vals[1] = RawHdr;
+    Vals[2] = Session->active_refresh_hz == 120u ? 120u : 60u;
+    Vals[3] = Session->hdr_enabled ? 1u : 0u;
+    if (!NT_SUCCESS(J813sOpenParamsKey(KEY_SET_VALUE, &Key)))
+        return;
+    for (ULONG i = 0; i < 4u; i++) {
+        UNICODE_STRING Name;
+        RtlInitUnicodeString(&Name, Names[i]);
+        (VOID)ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Vals[i], sizeof(ULONG));
+    }
+    ZwClose(Key);
 }
 
 static VOID J813sWriteS2rTelemetry(const struct asi_direct_session *Session,
@@ -1688,11 +1749,12 @@ static int J813sAttachStreams(PDIRECT_SESSION_CONTEXT C,
             i == ASI_DIRECT_STREAM_DCP ? &C->DcpDartIo : &C->Disp0DartIo;
 
         RtlZeroMemory(&Snap, sizeof(Snap));
-        G->attach_status = Board->dart_t8020
-                               ? ntasi_dart_t8020_handoff_attach(
-                                     &Snap, Io, Sid[i])
-                               : ntasi_dart_t8110_handoff_attach(
-                                     &Snap, Io, Sid[i]);
+        G->attach_status =
+            Board->dart_t6000
+                ? ntasi_dart_t6000_handoff_attach(&Snap, Io, Sid[i])
+                : (Board->dart_t8020
+                       ? ntasi_dart_t8020_handoff_attach(&Snap, Io, Sid[i])
+                       : ntasi_dart_t8110_handoff_attach(&Snap, Io, Sid[i]));
         G->tcr = Snap.tcr;
         G->ttbr = Snap.ttbr;
         G->pa_width = Snap.pa_width;
@@ -1948,7 +2010,7 @@ static VOID J813sReadDartErrors(
             Dart[i].status = ASI_DIRECT_ERR_MAP;
             continue;
         }
-        if (Board->dart_t8020) {
+        if (Board->dart_t8020 || Board->dart_t6000) {
             Dart[i].error =
                 J813sRead(Regs, NTASI_DART_T8020_HANDOFF_ERROR_OFFSET);
             Dart[i].streams =
@@ -2818,6 +2880,8 @@ static PDIRECT_SESSION_RUN J813sOpen(PDEVICE_OBJECT Pdo,
     Gate->probe_a2i_control = Probe->mbox_a2i_control;
 
     /* Item 2: this boot's probe must be clean before any write. */
+    ULONG J316cRaw120 = 0u;
+    ULONG J316cRawHdr = 0u;
     Platform = asi_direct_gate_check_probe_ex(Board, Probe, ProbeRoot);
     if (Platform == ASI_DIRECT_GATE_OK) {
         C->Ram = MmGetPhysicalMemoryRanges();
@@ -2923,6 +2987,16 @@ static PDIRECT_SESSION_RUN J813sOpen(PDEVICE_OBJECT Pdo,
         Config.s2r_panel_off_only =
             (C->S2rEnabled && C->S2rLayout != NULL &&
              C->S2rLayout->panel_off_only != 0u) ? 1u : 0u;
+        if (Board->board_id == ASI_DCP_BOARD_J316C) {
+            struct asi_direct_mode_policy Policy;
+            uint8_t Opt120 = J813sReadOptInDword(L"J316cEnable120Hz", &J316cRaw120);
+            uint8_t OptHdr = J813sReadOptInDword(L"J316cEnableHdr", &J316cRawHdr);
+            asi_direct_resolve_mode_policy(Board, Opt120, OptHdr, &Policy);
+            Config.requested_refresh_hz = Policy.requested_refresh_hz;
+            Config.hdr_override = Policy.hdr_enabled
+                                      ? ASI_DIRECT_HDR_FORCE_ON
+                                      : ASI_DIRECT_HDR_FORCE_OFF;
+        }
         struct asi_direct_session_ops SessionOps = J813sOps;
         if (C->S2rEnabled) {
             SessionOps.cpu_write32 = J813sCpuWrite32;
@@ -2939,6 +3013,9 @@ static PDIRECT_SESSION_RUN J813sOpen(PDEVICE_OBJECT Pdo,
     if (Platform == ASI_DIRECT_GATE_OK) {
         Run->SessionUsed = TRUE;
         Gate->start_status = asi_direct_session_start(Run->Session);
+        if (Board->board_id == ASI_DCP_BOARD_J316C) {
+            J813sWriteJ316cModeRecord(Run->Session, J316cRaw120, J316cRawHdr);
+        }
         if (Run->Session->client.timings.modes_seen > 0u && Run->Pdo != NULL) {
             HANDLE RegKey = NULL;
             if (NT_SUCCESS(IoOpenDeviceRegistryKey(
@@ -4481,9 +4558,11 @@ NTSTATUS AppleDisplayDirectOwnerResume(VOID)
         int Attach;
 
         RtlZeroMemory(&Snap[i], sizeof(Snap[i]));
-        Attach = Board->dart_t8020
-                     ? ntasi_dart_t8020_handoff_attach(&Snap[i], Io, Sid[i])
-                     : ntasi_dart_t8110_handoff_attach(&Snap[i], Io, Sid[i]);
+        Attach = Board->dart_t6000
+                     ? ntasi_dart_t6000_handoff_attach(&Snap[i], Io, Sid[i])
+                     : (Board->dart_t8020
+                            ? ntasi_dart_t8020_handoff_attach(&Snap[i], Io, Sid[i])
+                            : ntasi_dart_t8110_handoff_attach(&Snap[i], Io, Sid[i]));
         if (Attach != NTASI_DART_T8110_HANDOFF_MMIO_OK || Snap[i].valid == 0) {
             Status = Attach;
             State = J813S_RESUME_ATTACH;
@@ -4892,9 +4971,12 @@ uint32_t AppleDisplayDirectOwnerTimingFps16_16(VOID)
 BOOLEAN AppleDisplayDirectOwnerHdrCapable(VOID)
 {
     PDIRECT_SESSION_RUN Run = J813sOwner;
-    return Run != NULL && !Run->Stopped && Run->C.Board != NULL &&
+    return Run != NULL && !Run->Stopped && Run->Session != NULL &&
+           Run->C.Board != NULL &&
+           Run->Session->hdr_enabled != 0u &&
            (Run->C.Board->board_id == ASI_DCP_BOARD_J516C ||
-            Run->C.Board->board_id == ASI_DCP_BOARD_J514S) &&
+            Run->C.Board->board_id == ASI_DCP_BOARD_J514S ||
+            Run->C.Board->board_id == ASI_DCP_BOARD_J316C) &&
            Run->C.Board->panel_peak_nits > Run->C.Board->panel_max_nits;
 }
 

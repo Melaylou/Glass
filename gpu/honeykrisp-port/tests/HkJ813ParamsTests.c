@@ -102,7 +102,7 @@ main(void)
    CHECK(generation == 17 && variant == 'G' && chip == 0x8142);
    CHECK(u32_at(bytes, P_USC_GENERATION) == 3);
    CHECK(u32_at(bytes, P_HAL_GENERATION) == 300);
-   CHECK(u32_at(bytes, P_MAX_COMMANDS) == 1);
+   CHECK(u32_at(bytes, P_MAX_COMMANDS) == 64);
    CHECK((features & ~(AGX_D3DKMT_SUPPORTED_FEATURES |
                        AGX_D3DKMT_G17_SUPPORTED_FEATURES)) == 0);
    /* Linux e50ba38 m5/drm.rs user_range and file.rs VM_KERNEL_MIN_SIZE. */

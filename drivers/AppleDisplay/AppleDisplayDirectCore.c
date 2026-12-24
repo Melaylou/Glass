@@ -322,6 +322,60 @@ const struct asi_dcp_board_config asi_dcp_board_j804 = {
     .postoffice_mbox_length = ASI_J804_POSTOFFICE_MBOX_LENGTH,
 };
 
+const struct asi_dcp_board_config asi_dcp_board_j316c = {
+    .board_id = ASI_DCP_BOARD_J316C,
+    .proto = ASI_DCP_PROTO_V27_2,
+    .windows = {
+        [ASI_DIRECT_DISP_0] = {ASI_J316C_DISP_0_BASE, ASI_J316C_DISP_0_LENGTH},
+        [ASI_DIRECT_DISP_1] = {ASI_J316C_DISP_1_BASE, ASI_J316C_DISP_1_LENGTH},
+        [ASI_DIRECT_DISP0_DART] = {ASI_J316C_DISP0_DART_BASE,
+                                   ASI_J316C_DISP0_DART_LENGTH},
+        [ASI_DIRECT_DCP_DART] = {ASI_J316C_DCP_DART_BASE,
+                                 ASI_J316C_DCP_DART_LENGTH},
+        [ASI_DIRECT_DISP_2] = {ASI_J316C_DISP_2_BASE, ASI_J316C_DISP_2_LENGTH},
+        [ASI_DIRECT_DISP_3] = {ASI_J316C_DISP_3_BASE, ASI_J316C_DISP_3_LENGTH},
+        [ASI_DIRECT_DISP_4] = {ASI_J316C_DISP_4_BASE, ASI_J316C_DISP_4_LENGTH},
+    },
+    .asc_offset = ASI_J316C_ASC_OFFSET,
+    .mailbox_offset = ASI_J316C_MAILBOX_OFFSET,
+    .sid_dcp = ASI_J316C_DCP_SID,
+    .sid_piodma = ASI_J316C_PIODMA_SID,
+    .sid_scanout = ASI_J316C_SCANOUT_SID,
+    .require_range_inv = 0u, /* T6000 DART: whole-SID STREAM_COMMAND INVALIDATE */
+    .dva_base = ASI_J316C_DVA_BASE,
+    .arena_base = ASI_J316C_ARENA_BASE,
+    .arena_length = ASI_J316C_ARENA_LENGTH,
+    .d411_regs = {
+        {ASI_J316C_DISP_0_BASE, ASI_J316C_DISP_0_D411_LENGTH},
+        {ASI_J316C_DISP_1_BASE, ASI_J316C_DISP_1_LENGTH},
+        {ASI_J316C_DISP_2_BASE, ASI_J316C_DISP_2_LENGTH},
+        {ASI_J316C_DISP_3_BASE, ASI_J316C_DISP_3_LENGTH},
+        {ASI_J316C_DISP_4_BASE, ASI_J316C_DISP_4_LENGTH},
+        {0u, 0u},
+        {0u, 0u},
+    },
+    .d411_reg_count = 5u,
+    .bw_scratch_addr = ASI_J316C_BW_SCRATCH_BASE,
+    .bw_doorbell_addr = 0u,
+    .clocks_hz = {ASI_J316C_CLOCK0_HZ, 0u},
+    .clock_count = 2u,
+    .primary_slot = ASI_J316C_PRIMARY_SLOT,
+    .cursor_slot = ASI_J316C_CURSOR_SLOT,
+    .panel_width = ASI_J316C_PANEL_WIDTH,
+    .panel_height = ASI_J316C_PANEL_HEIGHT,
+    .panel_stride = ASI_J316C_PANEL_STRIDE,
+    .panel_width_mm = ASI_J316C_PANEL_WIDTH_MM,
+    .panel_height_mm = ASI_J316C_PANEL_HEIGHT_MM,
+    .panel_max_nits = ASI_J316C_PANEL_MAX_NITS,
+    .panel_peak_nits = ASI_J316C_PANEL_PEAK_NITS,
+    .edr_ceiling_x1000 = ASI_J316C_EDR_CEILING_X1000,
+    .preferred_refresh_hz = ASI_J316C_PREFERRED_REFRESH_HZ,
+    .crashlog_iova = 0u,
+    .crashlog_size = 0u,
+    .dart_t8020 = 0u,
+    .dart_t6000 = 1u,
+};
+
 const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id)
 {
     if (board_id == ASI_DCP_BOARD_J813)
@@ -336,6 +390,8 @@ const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id)
         return &asi_dcp_board_j313;
     if (board_id == ASI_DCP_BOARD_J804)
         return &asi_dcp_board_j804;
+    if (board_id == ASI_DCP_BOARD_J316C)
+        return &asi_dcp_board_j316c;
     return NULL;
 }
 
@@ -360,6 +416,9 @@ const struct asi_dcp_board_config *asi_dcp_board_detect_from_windows(
     if (asi_direct_resources_validate_ex(&asi_dcp_board_j804, memory,
                                        memory_count, 0, tmp) == ASI_DIRECT_OK)
         return &asi_dcp_board_j804;
+    if (asi_direct_resources_validate_ex(&asi_dcp_board_j316c, memory,
+                                       memory_count, 0, tmp) == ASI_DIRECT_OK)
+        return &asi_dcp_board_j316c;
     return NULL;
 }
 
@@ -440,12 +499,18 @@ int asi_direct_resources_validate(const struct asi_direct_range *memory,
                                           memory_count, interrupt_count, out);
 }
 
+static bool board_uses_t8020_regs(const struct asi_dcp_board_config *b)
+{
+    return b->dart_t8020 != 0u || b->dart_t6000 != 0u;
+}
+
 uint32_t asi_direct_root_slot_ex(const struct asi_dcp_board_config *board,
                                uint64_t iova)
 {
     const struct asi_dcp_board_config *b = board_or_default(board);
-    uint32_t max_entries = b->dart_t8020 ? NTASI_DART_T8020_HANDOFF_ROOT_ENTRIES
-                                         : ASI_DIRECT_ROOT_ENTRIES;
+    uint32_t max_entries = board_uses_t8020_regs(b)
+                               ? NTASI_DART_T8020_HANDOFF_ROOT_ENTRIES
+                               : ASI_DIRECT_ROOT_ENTRIES;
     if (iova < b->dva_base ||
         iova - b->dva_base >= (uint64_t)max_entries * ASI_DIRECT_ROOT_SLOT_SPAN)
         return UINT32_MAX;
@@ -462,8 +527,9 @@ int asi_direct_arena_check_ex(const struct asi_dcp_board_config *board,
                             uint32_t *first_busy)
 {
     const struct asi_dcp_board_config *b = board_or_default(board);
-    uint32_t max_entries = b->dart_t8020 ? NTASI_DART_T8020_HANDOFF_ROOT_ENTRIES
-                                         : ASI_DIRECT_ROOT_ENTRIES;
+    uint32_t max_entries = board_uses_t8020_regs(b)
+                               ? NTASI_DART_T8020_HANDOFF_ROOT_ENTRIES
+                               : ASI_DIRECT_ROOT_ENTRIES;
     uint32_t first = asi_direct_root_slot_ex(b, b->arena_base);
     uint32_t count = (uint32_t)(b->arena_length / ASI_DIRECT_ROOT_SLOT_SPAN);
 
@@ -489,7 +555,7 @@ int asi_direct_arena_check(const uint64_t root[ASI_DIRECT_ROOT_ENTRIES],
 static bool dart_offset_allowed_ex(const struct asi_dcp_board_config *b,
                                    uint32_t offset)
 {
-    if (b->dart_t8020) {
+    if (board_uses_t8020_regs(b)) {
         if (offset == NTASI_DART_T8020_HANDOFF_PARAMS1_OFFSET ||
             offset == NTASI_DART_T8020_HANDOFF_PARAMS2_OFFSET ||
             offset == NTASI_DART_T8020_HANDOFF_STREAM_COMMAND_OFFSET ||
@@ -656,11 +722,13 @@ static int walk_stream(const struct asi_dcp_board_config *b,
 {
     struct asi_direct_probe_stream *s = &r->streams[stream];
     const struct ntasi_dart_params *dart_params =
-        b->dart_t8020
-            ? &ntasi_dart_params_t8020
-            : (b->dart_gen3 ? &ntasi_dart_params_gen3
-                            : &ntasi_dart_params_t8110);
-    const size_t root_entries = b->dart_t8020
+        b->dart_t6000
+            ? &ntasi_dart_params_t6000
+            : (b->dart_t8020
+                   ? &ntasi_dart_params_t8020
+                   : (b->dart_gen3 ? &ntasi_dart_params_gen3
+                                   : &ntasi_dart_params_t8110));
+    const size_t root_entries = board_uses_t8020_regs(b)
                                     ? NTASI_DART_T8020_HANDOFF_ROOT_ENTRIES
                                     : NTASI_DART_INHERITED_TABLE_ENTRIES;
     const uint64_t *root = NULL;
@@ -786,7 +854,7 @@ int asi_direct_probe_collect_ex(const struct asi_dcp_board_config *board,
         NTASI_DART_T8020_HANDOFF_PARAMS1_OFFSET,
         NTASI_DART_T8020_HANDOFF_PARAMS2_OFFSET,
         NTASI_DART_T8020_HANDOFF_CONFIG_OFFSET};
-    const uint32_t *params = b->dart_t8020 ? params_t8020 : params_t8110;
+    const uint32_t *params = board_uses_t8020_regs(b) ? params_t8020 : params_t8110;
     int status;
 
     if (io == NULL || r == NULL || io->read32 == NULL ||
@@ -834,11 +902,15 @@ int asi_direct_probe_collect_ex(const struct asi_dcp_board_config *board,
         memset(&snap, 0, sizeof(snap));
         dart_io.context = &ctx;
         dart_io.read32 = dart_read32;
-        s->attach_status = b->dart_t8020
-                               ? ntasi_dart_t8020_handoff_attach(
-                                     &snap, &dart_io, board_stream_sid(b, i))
-                               : ntasi_dart_t8110_handoff_attach(
-                                     &snap, &dart_io, board_stream_sid(b, i));
+        s->attach_status =
+            b->dart_t6000
+                ? ntasi_dart_t6000_handoff_attach(
+                      &snap, &dart_io, board_stream_sid(b, i))
+                : (b->dart_t8020
+                       ? ntasi_dart_t8020_handoff_attach(
+                             &snap, &dart_io, board_stream_sid(b, i))
+                       : ntasi_dart_t8110_handoff_attach(
+                             &snap, &dart_io, board_stream_sid(b, i)));
         s->tcr = snap.tcr;
         s->ttbr = snap.ttbr;
         if (s->attach_status == NTASI_DART_T8110_HANDOFF_MMIO_ERR_IO) {
@@ -938,4 +1010,39 @@ size_t asi_direct_probe_serialize(const struct asi_direct_probe_result *r,
         p[0x19] = run->os_ram;
     }
     return total;
+}
+
+uint8_t asi_direct_opt_in_dword(int present, int type_is_dword,
+                                uint32_t raw_value)
+{
+    return (present != 0 && type_is_dword != 0 && raw_value == 1u) ? 1u : 0u;
+}
+
+void asi_direct_resolve_mode_policy(const struct asi_dcp_board_config *board,
+                                    uint8_t j316c_enable_120hz,
+                                    uint8_t j316c_enable_hdr,
+                                    struct asi_direct_mode_policy *out)
+{
+    if (out == NULL)
+        return;
+    out->requested_refresh_hz = 60u;
+    out->hdr_enabled = 0u;
+    if (board == NULL)
+        return;
+    if (board->board_id == ASI_DCP_BOARD_J316C) {
+        out->requested_refresh_hz = (j316c_enable_120hz == 1u) ? 120u : 60u;
+        out->hdr_enabled =
+            (j316c_enable_hdr == 1u &&
+             board->panel_peak_nits > board->panel_max_nits)
+                ? 1u
+                : 0u;
+        return;
+    }
+    out->requested_refresh_hz =
+        (board->preferred_refresh_hz == 120u) ? 120u : 60u;
+    if ((board->board_id == ASI_DCP_BOARD_J516C ||
+         board->board_id == ASI_DCP_BOARD_J514S) &&
+        board->panel_peak_nits > board->panel_max_nits) {
+        out->hdr_enabled = 1u;
+    }
 }
