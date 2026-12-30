@@ -8,3 +8,4 @@ tests/images/
 
 # A layout describes one Mac: never commit or share it.
 layouts/*.json
+layouts/*.cmd

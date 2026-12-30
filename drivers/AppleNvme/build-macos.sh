@@ -45,10 +45,16 @@ if (( ! readonly_validation )); then
 import json, sys
 lay = json.load(open(sys.argv[1]))
 sec = lay["sector"]
-p = lay["partitions"][lay["windows_expect_index"]]
-assert p["base"] % sec == 0 and p["size"] % sec == 0, "not sector aligned"
-assert p["type"].upper() == "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", "window is not a basic-data partition"
-print(p["base"] // sec, p["size"] // sec, sec, p["note"])
+# "window": the layout's partitions the window spans (make-layout.py --boot); default: Windows alone.
+idx = lay.get("window", [lay["windows_expect_index"]])
+assert lay["windows_expect_index"] in idx, "the window must hold the Windows partition"
+sel = [lay["partitions"][i] for i in idx]
+for p in sel:
+    assert p["base"] % sec == 0 and p["size"] % sec == 0, "not sector aligned"
+    assert p["type"].upper() == "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", "window is not a basic-data partition"
+for a, b in zip(sel, sel[1:]):
+    assert a["base"] + a["size"] == b["base"], "the window's partitions are not adjacent"
+print(sel[0]["base"] // sec, sum(p["size"] for p in sel) // sec, sec, "+".join(p["note"] for p in sel))
 PY
 ) || { print -u2 'could not derive the write window'; exit 2; }
     read -r fence_first fence_count fence_bs fence_note <<< "$fence_desc"
